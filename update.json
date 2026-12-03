@@ -1,22 +1,21 @@
 {
- "version": "0.85",
- "versionCode": 256,
- "url": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.85/paopaocat-preview-0.85-20261127-arm64-v8a.apk",
- "size": 174121371,
- "sha256": "a676e8d77a297a87800ed08dd91f78411bb9cf0cffbe6e995b8fcc36bce26904",
- "urlFull": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.85/paopaocat-preview-0.85-20261127-arm64-v8a.apk",
- "sizeFull": 174121371,
- "sha256Full": "a676e8d77a297a87800ed08dd91f78411bb9cf0cffbe6e995b8fcc36bce26904",
- "minVersionCode": 0,
- "publishedAt": "2026-11-27",
- "highlight": "0.85：一个厂家名就能废掉所有模型 + 本地 Office 工具从没挂上过 —— 修掉两条“真机才炸”的坑",
- "notes": [
-  "**修好：厂家名以数字开头（比如「7API」）会让所有模型一起不可用**。我们给每个厂家生成一个凭据变量名，输入「7API」算出的是 `7API_API_KEY` —— 以数字开头，引擎的凭据引用要求以字母或下划线开头，直接抛 TypeError → 整条模型插件不激活 → 所有厂家都没有适配器 → 发消息只会看到「会话没能建起来」，而且报的是别的厂家名，根本指不到那个名字上。现在变量名永远合法，存量配置读盘时自动改名，Key 不会丢。",
-  "**新增：写模型配置前的校验**。重复的模型 id、非法的上下文长度、不是 http(s) 的 Base URL、未知协议、非法凭据引用 —— 这些都会让引擎整表拒绝。现在写盘前先挑一遍：能修的修（去重 / 兜底 / 回落），修不了的只丢那一条并写进日志，不再让一条坏配置把几十个模型一起带走。",
-  "**修好：本地 Office 三个工具（读表格 / 写单元格 / 追加段落）从来没挂上过**。真机上一直是「探活失败：node 提前退出 exit=0」、两路零输出。根因是工具箱脚本最后那句“是不是被直接运行”的判断太脆：路径只要差一点（软链 / realpath），就判成“被 import 进来”，主函数根本不执行、进程静默退出 0。现在改成按文件名兜底，并加了探针把这条钉住。",
-  "**修好：老系统 WebView 打不开 Bot 页的「选择工作区目录」**。报的是 `AbortSignal.any is not a function` —— 页面用了近两年才进 Chromium 的 API，而国产 ROM 的 WebView 常年冻结在更老的版本。现在页面加载前补上 7 个 API，补了哪几个会写进诊断日志。",
-  "**修好：诊断报告的关键段不再把数字打码**。之前 `HTTP 400` 显示成 `HTTP #`、`7API_API_KEY` 显示成 `#API_API_KEY`、`180 秒` 显示成 `# 秒` —— 结论就藏在被抹掉的数字里。",
-  "**新增：检查更新多一条 Gitee 线路**。前两条源都是 GitHub 系，被 reset 时会一起挂。现在三条并发、谁先回用谁。"
- ],
- "patches": []
+  "version": "0.86",
+  "versionCode": 257,
+  "url": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.86/paopaocat-preview-0.86-arm64-v8a.apk",
+  "size": 174157345,
+  "sha256": "ed5a712152e116a3988ca624252298e60dc8a450762a4631d91f3c6319d9624e",
+  "urlFull": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.86/paopaocat-preview-0.86-arm64-v8a.apk",
+  "sizeFull": 174157345,
+  "sha256Full": "ed5a712152e116a3988ca624252298e60dc8a450762a4631d91f3c6319d9624e",
+  "minVersionCode": 0,
+  "publishedAt": "2026-12-03",
+  "highlight": "0.86：会话能节选复制；左右滑动切页下架；一条坏配置不再让你彻底用不了",
+  "notes": [
+    "**新增：会话里能节选复制。** 长按消息选「选择文字」，正文变成可拖选的一段 —— 选完点系统的「复制」，再点「完成」退出。",
+    "**去掉：左右滑动切换页面。** 在 Bot 页误触、想横滑网页内容时被整页切走，这一版整个下架；切页只点底部标签（翻页动画和\"上次停在哪一页\"都保留）。",
+    "**修好：模型「测试并保存」的误报。** 现在先读这家的模型清单（不消耗额度），只有清单给不出结论时才真发一次。",
+    "**新增：模型配置写坏了会自动退回上一次能用的那份。** 一条坏配置不再让所有模型一起不可用，你没发出去的那句话会留在输入框里。",
+    "**新增：诊断报告带上 WebView 与 node 版本。**"
+  ],
+  "patches": []
 }
