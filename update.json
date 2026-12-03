@@ -1,21 +1,8 @@
 {
-  "version": "0.86",
+  "versionName": "0.86",
   "versionCode": 257,
-  "url": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.86/paopaocat-preview-0.86-arm64-v8a.apk",
   "size": 174157345,
   "sha256": "ed5a712152e116a3988ca624252298e60dc8a450762a4631d91f3c6319d9624e",
-  "urlFull": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.86/paopaocat-preview-0.86-arm64-v8a.apk",
-  "sizeFull": 174157345,
-  "sha256Full": "ed5a712152e116a3988ca624252298e60dc8a450762a4631d91f3c6319d9624e",
-  "minVersionCode": 0,
-  "publishedAt": "2026-12-03",
-  "highlight": "0.86：会话能节选复制；左右滑动切页下架；一条坏配置不再让你彻底用不了",
-  "notes": [
-    "**新增：会话里能节选复制。** 长按消息选「选择文字」，正文变成可拖选的一段 —— 选完点系统的「复制」，再点「完成」退出。",
-    "**去掉：左右滑动切换页面。** 在 Bot 页误触、想横滑网页内容时被整页切走，这一版整个下架；切页只点底部标签（翻页动画和\"上次停在哪一页\"都保留）。",
-    "**修好：模型「测试并保存」的误报。** 现在先读这家的模型清单（不消耗额度），只有清单给不出结论时才真发一次。",
-    "**新增：模型配置写坏了会自动退回上一次能用的那份。** 一条坏配置不再让所有模型一起不可用，你没发出去的那句话会留在输入框里。",
-    "**新增：诊断报告带上 WebView 与 node 版本。**"
-  ],
-  "patches": []
+  "url": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.86/paopaocat-preview-0.86-arm64-v8a.apk",
+  "notes": "0.86：会话支持节选复制；左右滑动切页下架；模型测试误报修复；坏配置自动回滚；诊断报告补 WebView/node 版本；鸿蒙版同步发布。"
 }
