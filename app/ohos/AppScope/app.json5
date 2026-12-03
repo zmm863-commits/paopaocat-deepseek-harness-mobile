@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.dshmobile.dsh_mobile",
     "vendor": "example",
-    "versionCode": 1000000,
-    "versionName": "1.0.0",
+    "versionCode": 1000257,
+    "versionName": "0.86",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }

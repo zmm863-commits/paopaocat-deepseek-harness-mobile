@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'android_toolbox.dart';
+import 'bot_server.dart';
+import 'acp_io.dart';
 import 'dsh_runtime.dart';
 import 'diagnostics_log.dart';
 
@@ -19,10 +21,23 @@ import 'diagnostics_log.dart';
 ///   - server→client 请求：session/request_permission（必须应答，否则会话卡住）
 /// 服务端的请求 id 与客户端 id 空间独立，回复时要原样带回 `msg.id`。
 class AcpClient {
-  AcpClient({required this.process, this.onLog});
+  AcpClient({required this.io, this.onLog});
 
-  final Process process;
+  /// 传输层：Android 是子进程管道，鸿蒙是进程内 node 的 socketpair（见 [AcpIo]）。
+  final AcpIo io;
   final void Function(String message)? onLog;
+
+  /// 鸿蒙的"每进程一个 node"单例（见 [start]）。
+  ///
+  /// `node::Start` 每进程只能调一次 —— 所以进程内模式下**全 App 共用一个
+  /// AcpClient**（多个会话在同一个 ACP server 上复用，sessionId 各自独立）。
+  static AcpClient? _inprocSingleton;
+
+  /// 正在启动中的进程内 node（并发 start 都等这同一个 Future）。
+  ///
+  /// 为什么必须有：预热（启动时）和聊天页（点发送时）会**同时**要 ACP，
+  /// 而 node::Start 每进程只能调一次 —— 两边各发一次 startNode 就崩。
+  static Future<AcpClient>? _inprocStarting;
 
   final Map<int, Completer<Map<String, dynamic>>> _pending = {};
   int _nextId = 1;
@@ -187,6 +202,35 @@ class AcpClient {
         ' LD_LIBRARY_PATH=${env.containsKey('LD_LIBRARY_PATH') ? '有' : '无'}'
         ' PATH=${env.containsKey('PATH') ? '有' : '无'}'
         ' 厂家变量=${apiKeys.length}');
+    // ── 鸿蒙：没有 execve，node 只能跑在**本进程**里 ──────────────────
+    //
+    // 三个硬约束（全部真机实测，写在 `ohos-node/README.md`）：
+    //   1. 用 `Process.start` 起 libnode.so → `ProcessException: Permission denied`
+    //      （seccomp 不允许 exec 应用私有目录里的东西）；
+    //   2. `node::Start` **每个进程只能调一次** → 全 App 共用一个 ACP 客户端；
+    //   3. W^X：必须 `--jitless --wasm-jitless` + jitless shim，否则 V8 申请
+    //      可执行内存时直接 fatal；CLI 入口还得换成 wrapper（`import.meta.main`
+    //      在嵌入场景恒 undefined，bin.js 会静默退出）。
+    if (_hostedOnOhos() && kOhosInprocAcpEnabled) {
+      final shared = _inprocSingleton;
+      if (shared != null) {
+        onLog?.call('[acp] 鸿蒙：复用已在跑的进程内 node（node::Start 每进程一次）');
+        return shared;
+      }
+      final inflight = _inprocStarting;
+      if (inflight != null) {
+        onLog?.call('[acp] 鸿蒙：已有一次进程内启动在进行，等它');
+        return inflight;
+      }
+      final started = _startInproc(runtime, env, overlayPath, filesDir, onLog);
+      _inprocStarting = started;
+      try {
+        return await started;
+      } finally {
+        _inprocStarting = null;
+      }
+    }
+
     final process = await Process.start(
       runtime.nodeBinary,
       args,
@@ -194,27 +238,112 @@ class AcpClient {
       includeParentEnvironment: true,
       workingDirectory: workspace,
     );
-    final client = AcpClient(process: process, onLog: onLog);
+    final client = AcpClient(io: ProcessAcpIo(process), onLog: onLog);
     client._pump();
     await client._initialize();
     return client;
   }
 
+  /// 真正启动进程内 node + ACP（只在鸿蒙走；并发由 [_inprocStarting] 串起来）。
+  static Future<AcpClient> _startInproc(
+    DshRuntime runtime,
+    Map<String, String> env,
+    String? overlayPath,
+    String filesDir,
+    void Function(String message)? onLog,
+  ) async {
+    final cliEntry = await BotServer.ensureOhosCliWrapper(runtime);
+    final jitlessShim = await BotServer.ensureOhosJitlessShim(runtime);
+    final inprocArgs = <String>[
+      '--expose-internals',
+      '--jitless',
+      '--wasm-jitless',
+      '--require', jitlessShim,
+      '--require', runtime.fsShim,
+      '--require', runtime.execShimPath,
+      // 鸿蒙不允许执行外部程序：这个 shim 把 child_process.spawn 换成同进程执行器。
+      '--require', runtime.ohosInprocShimPath,
+      cliEntry,
+      '--profile', 'acp',
+      if (overlayPath != null && File(overlayPath).existsSync()) ...[
+        '--patch',
+        overlayPath,
+      ],
+    ];
+    onLog?.call('[acp] 鸿蒙进程内 node argv：${inprocArgs.join(' ')}');
+    DiagnosticsLog.add(
+        'dsh-chat', '鸿蒙进程内 node argv：${inprocArgs.join(' ')}');
+    final logsDir = Directory('$filesDir/logs');
+    if (!logsDir.existsSync()) logsDir.createSync(recursive: true);
+    final io = await InprocAcpIo.start(
+      args: inprocArgs,
+      env: env,
+      tracePath: '${logsDir.path}/ohos-acp-trace.txt',
+      stderrPath: '${logsDir.path}/ohos-acp-stderr.log',
+    );
+    DiagnosticsLog.add('dsh-chat', '鸿蒙：node startNode 请求已发出，开始 initialize');
+    final client = AcpClient(io: io, onLog: onLog);
+    client._pump();
+    await client._initialize();
+    _inprocSingleton = client;
+    DiagnosticsLog.add('dsh-chat', '鸿蒙：进程内 node ACP initialize 通过');
+    onLog?.call('[acp] 鸿蒙：进程内 node 已就绪（socketpair 当 stdio）');
+    return client;
+  }
+
+  /// 鸿蒙"进程内 ACP"总开关（0.86）。
+  ///
+  /// **2026-11-29 起默认 true**：卡点（undici 的 WASM）已用"node_modules 里放
+  /// `undici` 替身包"绕过（`BotServer.ensureUndiciStubPackage`），不再需要 JIT/WASM。
+  /// 若替身失效，会被下面的 fatal 打回原形：
+  ///
+  /// ```
+  /// dsh: fatal load failure: ReferenceError: WebAssembly is not defined
+  ///   at lazyllhttp (node:internal/deps/undici/undici:6340:9)
+  /// ```
+  ///
+  /// 根因不在传输，在**运行时能力**：鸿蒙 W^X 禁止可执行内存 → node 必须 `--jitless`
+  /// → 这套 libnode（v24.2.0 社区版 / v22.14.0 自建版，两个都探过）**没有** V8 的
+  /// WASM 解释器 → 真机实测 `typeof WebAssembly === 'undefined'` → undici 的
+  /// llhttp（WASM）必炸。DSH 的 HTTP 客户端走的就是 undici，所以"一发消息就 SIGABRT"。
+  ///
+  /// 打开它的前提（二选一，都不在本轮范围内）：
+  ///   1. 拿到鸿蒙的 `ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY`（AGC ACL 申请），
+  ///      于是可以去 `--jitless` 用正常 JIT + WASM；
+  ///   2. 用编进了 DrumBrake（V8 的 WASM 解释器）的 libnode 替换随包那份。
+  ///
+  /// 在满足之前保持 false：鸿蒙发消息会走老路，给一句"进程起不来"的**可读错误**，
+  /// 而不是把整个 App 崩掉（真机上崩一次就是"闪退"，体验差得多）。
+  ///
+  /// ⚠️ 2026-12-02 夜：**打开**。理由不是 WASM 解决了（它没解决），而是这两条已经兜住：
+  ///   1. `node_modules/undici` 真替身（`0.0.0-dsh-ohos-shim`，node:http 重写 fetch/ProxyAgent）
+  ///      —— 任何 `import("undici")` 都解析到它，不再碰 node 内置的 WASM llhttp；
+  ///   2. jitless-shim 的 `uncaughtException`/`unhandledRejection` 兜底 —— 万一还有路径
+  ///      触发内置 undici，也只记一行日志，不再走 `Environment::Exit → abort` 把 App 带走。
+  /// Bot 路径（dsh web）连日实测已证明这套组合能跑通会话，ACP 走的是同一份 shim 与替身。
+  static const bool kOhosInprocAcpEnabled = true;
+
+  /// 是不是鸿蒙（用 `operatingSystem` 字符串判，标准 Flutter 里没有 `Platform.isOhos`）。
+  static bool _hostedOnOhos() {
+    try {
+      return Platform.operatingSystem == 'ohos';
+    } catch (_) {
+      return false;
+    }
+  }
+
   void _pump() {
-    process.stdout
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .transform(const LineSplitter())
-        .listen(_onLine, onError: (e) => onLog?.call('[acp] stdout error: $e'));
+    io.stdoutLines.listen(_onLine,
+        onError: (e) => onLog?.call('[acp] stdout error: $e'));
 
     // ACP 的进度/推理提示走 stderr，仅用于日志，不参与协议。
-    process.stderr
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .transform(const LineSplitter())
-        .listen((line) {
+    io.stderrLines.listen((line) {
       if (line.trim().isNotEmpty) onLog?.call('[acp:stderr] ${line.trim()}');
     }, onError: (_) {});
 
-    process.exitCode.then((code) {
+    // 子进程模式才有"退出码"这个信号；进程内模式只能靠协议超时兜底。
+    final p = io is ProcessAcpIo ? (io as ProcessAcpIo).process : null;
+    p?.exitCode.then((code) {
       onLog?.call('[acp] process exited with $code');
       _closed = true;
       for (final c in _pending.values) {
@@ -282,7 +411,7 @@ class AcpClient {
 
   void _raw(Map<String, dynamic> msg) {
     if (_closed) return;
-    process.stdin.write('${jsonEncode(msg)}\n');
+    io.writeLine(jsonEncode(msg));
   }
 
   /// 发一个请求并等结果。
@@ -618,12 +747,10 @@ class AcpClient {
   }
 
   Future<void> close() async {
-    try {
-      await process.stdin.close();
-    } catch (_) {}
-    await Future<void>.delayed(const Duration(milliseconds: 300));
-    process.kill();
+    if (_closed) return;
     _closed = true;
+    // 进程内模式：**不能**杀 node（每进程只能起一次），[InprocAcpIo.close] 只停轮询。
+    await io.close();
   }
 }
 
