@@ -88,4 +88,8 @@ const String kBroadcastManifestName = 'notice.json';
 List<String> defaultBroadcastSources() => <String>[
       'https://raw.githubusercontent.com/$kUpdateRepo/main/$kBroadcastManifestName',
       'https://cdn.jsdelivr.net/gh/$kUpdateRepo@main/$kBroadcastManifestName',
+      // 2026-12-03：补 Gitee 兜底。公告原先只有上面两条（都是 GitHub 系），
+      // 实测鸿蒙机上 raw 超时、jsDelivr 直接 403 —— 两条一起挂，新公告推不出去。
+      // Gitee 是独立线路（国内直连 46ms），更新检查早就带它，公告这边漏了。
+      'https://gitee.com/$kGiteeRepo/raw/main/$kBroadcastManifestName',
     ];
