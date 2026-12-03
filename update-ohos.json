@@ -1,21 +1,8 @@
 {
-  "version": "0.86",
+  "versionName": "0.86",
   "versionCode": 1000257,
+  "size": 417014308,
+  "sha256": "d2e4395e00fd1c1142b174714ea33ad169ae7bddfa566866daef9d5f0986e83c",
   "url": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.86/DSH-Mobile-harmony-0.86.hap",
-  "size": 417011280,
-  "sha256": "87f7edb623ba24a95a5526e99e38ffc59c867a6cc92b2752f6f88098ad9621a8",
-  "urlFull": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.86/DSH-Mobile-harmony-0.86.hap",
-  "sizeFull": 417011280,
-  "sha256Full": "87f7edb623ba24a95a5526e99e38ffc59c867a6cc92b2752f6f88098ad9621a8",
-  "minVersionCode": 0,
-  "publishedAt": "2026-12-03",
-  "highlight": "鸿蒙版 0.86：会话、PPT / Excel / Word、生图、联网搜索全通",
-  "notes": [
-    "**华为鸿蒙版首次发布。** 会话、PPT / Excel / Word、生图、联网搜索都能跑。",
-    "**补上鸿蒙的权限查询与系统选择器**：相册选图、选文件、拍照走系统选择器。",
-    "**后台异常只记一行日志**，不再把整个 App 带走。",
-    "**主聊天「开始新会话」（进程内 node）可用。**",
-    "注意：鸿蒙版读的是 `update-ohos.json`，和安卓的 `update.json` 是两个文件。"
-  ],
-  "patches": []
+  "notes": "0.86 鸿蒙版：功能与安卓对齐；本版修复设置不持久化（主题/语言/字号重启后被保留）。"
 }
