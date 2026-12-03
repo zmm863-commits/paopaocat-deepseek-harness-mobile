@@ -35,11 +35,35 @@
 /// （国内网络的自救手段）。
 library;
 
+import 'dart:io' show Platform;
+
 /// 仓库坐标。**换仓库时只改这一处**（更新源、下载页、Release 接口都跟着走）。
 const String kUpdateRepo = 'zmm863-commits/paopaocat-deepseek-harness-mobile';
 
 /// 更新清单的文件名。放**仓库根目录**（与 `README.md` 并排）。
 const String kUpdateManifestName = 'update.json';
+
+/// 鸿蒙版专用的更新清单（**和安卓那份不是同一个文件**）。
+///
+/// 原因：两个平台的安装包格式不同（安卓 .apk / 鸿蒙 .hap），下载链接、体积、
+/// sha256 都不一样。0.86 之前这里只有 `update.json` 一个名字，鸿蒙版会去读
+/// 安卓的清单 —— 提示「有新版本」，点下载却拿到一个装不上的 APK。
+const String kUpdateManifestNameOhos = 'update-ohos.json';
+
+/// 当前平台该读哪份更新清单。
+///
+/// 用 `operatingSystem` 字符串判鸿蒙（标准 Flutter 没有 `Platform.isOhos`，
+/// 与 acp_client.dart 里同一套判法）。
+String currentUpdateManifestName() {
+  try {
+    if (Platform.operatingSystem == 'ohos') {
+      return kUpdateManifestNameOhos;
+    }
+  } catch (_) {
+    // 取不到就当安卓/桌面，回到主清单
+  }
+  return kUpdateManifestName;
+}
 
 /// Gitee 上的**同源镜像**（仓库坐标）。国内用户的主入口。
 ///
@@ -61,9 +85,9 @@ const String kGiteeRepo = 'paopaocat/paopaocat-deepseek-harness-mobile';
 ///   3. **Gitee 同源镜像** —— 前两条都是 GitHub 系，被墙/被 reset 时会**一起**挂，
 ///      这条是完全独立的线路（2026-11-27 补）。
 List<String> defaultUpdateSources() => <String>[
-      'https://raw.githubusercontent.com/$kUpdateRepo/main/$kUpdateManifestName',
-      'https://cdn.jsdelivr.net/gh/$kUpdateRepo@main/$kUpdateManifestName',
-      'https://gitee.com/$kGiteeRepo/raw/main/$kUpdateManifestName',
+      'https://raw.githubusercontent.com/$kUpdateRepo/main/${currentUpdateManifestName()}',
+      'https://cdn.jsdelivr.net/gh/$kUpdateRepo@main/${currentUpdateManifestName()}',
+      'https://gitee.com/$kGiteeRepo/raw/main/${currentUpdateManifestName()}',
     ];
 
 /// GitHub 官方的"最新 Release"接口（可选兜底，**当前没接进主流程**）。
