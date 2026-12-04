@@ -1,8 +1,8 @@
 {
-  "versionName": "0.86",
-  "versionCode": 257,
-  "size": 174157345,
-  "sha256": "ed5a712152e116a3988ca624252298e60dc8a450762a4631d91f3c6319d9624e",
-  "url": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.86/paopaocat-preview-0.86-arm64-v8a.apk",
-  "notes": "0.86：会话支持节选复制；左右滑动切页下架；模型测试误报修复；坏配置自动回滚；诊断报告补 WebView/node 版本；鸿蒙版同步发布。"
+ "version": "0.86",
+ "versionCode": 257,
+ "size": 174157345,
+ "sha256": "ed5a712152e116a3988ca624252298e60dc8a450762a4631d91f3c6319d9624e",
+ "url": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.86/paopaocat-preview-0.86-arm64-v8a.apk",
+ "notes": "0.86：会话支持节选复制；左右滑动切页下架；模型测试误报修复；坏配置自动回滚；诊断报告补 WebView/node 版本；鸿蒙版同步发布。"
 }
