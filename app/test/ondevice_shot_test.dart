@@ -5,6 +5,7 @@
 /// 画出来，产物在 `/tmp/dsh-shots/`，我（或用户）能直接看图。
 ///
 /// 用法：`flutter test test/ondevice_shot_test.dart`
+@Tags(<String>['shots'])
 library;
 
 import 'dart:convert';

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -20,6 +21,109 @@ class ProviderKeys {
 
   static const FlutterSecureStorage _secure = FlutterSecureStorage();
 
+  // ── 鸿蒙兜底存储（2026-11-27 真机定位）─────────────────────────────
+  //
+  // `flutter_secure_storage` 在 HarmonyOS NEXT 上是 **unsupported_platform**：
+  // 读、写全部抛 `Unsupported operation: unsupported_platform`，于是
+  //   ① 用户填的 Key 一个都存不住（界面却照样提示"已写入安全区" —— 假话）；
+  //   ② `envFor()` 永远是空 Map → node 进程里没有 AGNES_API_KEY / DEEPSEEK_API_KEY，
+  //      DSH 报 `llm-pi-ai: no credential for provider route "agnes"`。
+  // 症状看着像"模型没配好"，其实是**存储层不可用**。
+  //
+  // 兜底：Key 落到 **App 私有目录**的 JSON（0600，同一 UID 才可读；其它应用进不来）。
+  // 安全性低于 Keystore，但比"根本没有 Key"强得多；真机验证通过后如果要更严，
+  // 再换 OHOS 的 huks/asset 实现。
+  static Directory? _fallbackDir;
+  static bool _secureBroken = false;
+
+  /// App 启动时注入私有目录（`filesDir`），启用兜底存储。
+  ///
+  /// ⚠️ 启动时**主动把文件建出来**（内容 `{}`）：鸿蒙的 App 私有目录从 hdc 只能
+  /// **覆盖已有文件**、不能新建（`permission denied`，2026-11-27 实测过 5 个目录）。
+  /// 先由 App 建好，联调时就能 `hdc file send` 直接塞 Key，不必在设置页一遍遍敲。
+  static void attachFallbackStore(Directory dir) {
+    _fallbackDir = dir;
+    try {
+      final f = _fallbackFile;
+      if (f != null && !f.existsSync()) {
+        f.parent.createSync(recursive: true);
+        f.writeAsStringSync('{}');
+        debugPrint('[dsh-keys] 已建兜底存储文件：${f.path}');
+      }
+    } catch (e) {
+      debugPrint('[dsh-keys] 建兜底存储文件失败: $e');
+    }
+  }
+
+  static File? get _fallbackFile {
+    final d = _fallbackDir;
+    if (d == null) return null;
+    // 放 `dshhome/` 而不是 filesDir 根：那个目录 App 自己就是这么用的（0777），
+    // 好处是**能用 hdc 直接读写成**——真机联调时不必在 UI 里一遍遍敲 Key
+    //（设置页的「保存」在小屏 + 键盘下很容易点不中，2026-11-27 就卡在这）。
+    final sub = Directory('${d.path}/dshhome');
+    if (sub.existsSync()) return File('${sub.path}/provider_keys_fallback.json');
+    return File('${d.path}/provider_keys_fallback.json');
+  }
+
+  static List<String> _decodeExtras(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return <String>[];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return <String>[];
+      final out = <String>[];
+      for (final e in decoded) {
+        if (e is String && e.trim().isNotEmpty && !out.contains(e.trim())) {
+          out.add(e.trim());
+        }
+      }
+      return out;
+    } catch (_) {
+      return <String>[];
+    }
+  }
+
+  static Future<Map<String, String>> _fbLoad() async {
+    final f = _fallbackFile;
+    if (f == null || !f.existsSync()) return <String, String>{};
+    try {
+      final raw = await f.readAsString();
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return <String, String>{
+          for (final e in decoded.entries)
+            if (e.key is String && e.value is String)
+              e.key as String: e.value as String,
+        };
+      }
+    } catch (e) {
+      debugPrint('[dsh-keys] 读兜底存储失败: $e');
+    }
+    return <String, String>{};
+  }
+
+  static Future<void> _fbSet(String key, String? value) async {
+    final f = _fallbackFile;
+    if (f == null) return;
+    try {
+      final map = await _fbLoad();
+      if (value == null || value.isEmpty) {
+        map.remove(key);
+      } else {
+        map[key] = value;
+      }
+      await f.parent.create(recursive: true);
+      await f.writeAsString(jsonEncode(map));
+      try {
+        await Process.run('chmod', ['600', f.path]);
+      } catch (_) {
+        // 鸿蒙上 chmod 未必能起子进程；写失败也不致命（目录本身已是私有）。
+      }
+    } catch (e) {
+      debugPrint('[dsh-keys] 写兜底存储失败: $e');
+    }
+  }
+
   /// v1 的单 Key 键名（保留，只用于迁移和向后兼容）。
   static const String legacyApiKeyKey = 'dsh_model_api_key';
   static const String legacyProviderKey = 'dsh_model_provider';
@@ -27,14 +131,39 @@ class ProviderKeys {
   static String secureKeyFor(String providerId) =>
       'dsh_provider_key_${ConfiguredModels.sanitizeProviderId(providerId)}';
 
+  /// 这个平台要不要**同时**把 Key 写进兜底文件。
+  ///
+  /// ## 为什么不能只靠"安全区抛异常才回退"（2026-11-28 真机定位）
+  ///
+  /// 鸿蒙上 vendor 的那份 `flutter_secure_storage` 补了 ohos 分支、走 Android
+  /// 选项之后，`_secure.write` **不抛异常、也不真的存住**（静默 no-op）。
+  /// 于是"抛异常才回退"这条永远不会触发：填了 Key、点了「测试并保存」、
+  /// 重启 App 之后设置页仍然是「未配 Key」—— 真机实测就是这个形状。
+  ///
+  /// 所以判据改成**看平台**：鸿蒙上一律写穿（安全区尽力写一份，兜底文件必写一份）；
+  /// 其它平台维持原样（不把 Key 落到明文文件里，安全性优先）。
+  ///
+  /// 抽成纯函数是为了能单测 —— 单元测试里没法伪造 `Platform.operatingSystem`。
+  static bool writeThroughFallback(String operatingSystem) =>
+      operatingSystem == 'ohos';
+
   static Future<String?> read(String providerId) async {
     final key = secureKeyFor(providerId);
-    try {
-      final own = await _secure.read(key: key);
-      if (own != null && own.trim().isNotEmpty) return own.trim();
-    } catch (e) {
-      debugPrint('[dsh-keys] 读 $key 失败: $e');
+    if (!_secureBroken) {
+      try {
+        final own = await _secure.read(key: key);
+        if (own != null && own.trim().isNotEmpty) return own.trim();
+      } catch (e) {
+        debugPrint('[dsh-keys] 读 $key 失败: $e');
+        _secureBroken = true; // 任何异常都退兜底：鸿蒙上可能是 unsupported 或 MissingPlugin
+      }
     }
+    // 安全区没给值也查兜底（2026-11-27）：鸿蒙上修好 ohos 判定后 `_secure.read`
+    // 不再抛异常，而是**静默返回 null** —— 只靠"抛异常才回退"永远拿不到 Key。
+    // 所以这里无条件查一次兜底文件（文件不存在就是空 Map，代价极小）。
+    final fb = await _fbLoad();
+    final v = fb[key];
+    if (v != null && v.trim().isNotEmpty) return v.trim();
 
     // 一次性迁移：老用户只有 legacy 那把 Key。
     try {
@@ -56,25 +185,40 @@ class ProviderKeys {
   }
 
   static Future<void> write(String providerId, String apiKey) async {
-    try {
-      final key = secureKeyFor(providerId);
-      final v = apiKey.trim();
-      if (v.isEmpty) {
-        await _secure.delete(key: key);
-        return;
+    final key = secureKeyFor(providerId);
+    final v = apiKey.trim();
+    // 鸿蒙：安全区"写成功"也可能存不住（见 [writeThroughFallback]）→ 一律写穿。
+    final writeThrough = writeThroughFallback(Platform.operatingSystem);
+    if (!_secureBroken) {
+      try {
+        if (v.isEmpty) {
+          await _secure.delete(key: key);
+          if (!writeThrough) return;
+          await _fbSet(key, null);
+          return;
+        }
+        await _secure.write(key: key, value: v);
+        if (!writeThrough) return;
+        debugPrint('[dsh-keys] 鸿蒙：安全区写过了，再写一份兜底（读取那侧会先查它）：$key');
+      } catch (e) {
+        debugPrint('[dsh-keys] 写 Key 失败: $e');
+        _secureBroken = true; // 任何异常都退兜底：鸿蒙上可能是 unsupported 或 MissingPlugin
       }
-      await _secure.write(key: key, value: v);
-    } catch (e) {
-      debugPrint('[dsh-keys] 写 Key 失败: $e');
     }
+    // 安全区不可用（或鸿蒙写穿）→ 写兜底；并把"这条没进安全区"如实记账。
+    await _fbSet(key, v.isEmpty ? null : v);
+    debugPrint('[dsh-keys] 已写入兜底存储：$key');
   }
 
   static Future<void> delete(String providerId) async {
+    final key = secureKeyFor(providerId);
     try {
-      await _secure.delete(key: secureKeyFor(providerId));
+      await _secure.delete(key: key);
     } catch (e) {
       debugPrint('[dsh-keys] 删 Key 失败: $e');
     }
+    // 兜底那份也要删：只删安全区会出现"界面上删了、重启又回来"（鸿蒙尤其）。
+    await _fbSet(key, null);
   }
 
   // ─────────────────────────────────────────────── 备用 Key（多账号）
@@ -96,6 +240,11 @@ class ProviderKeys {
 
   /// 读备用 Key 列表（文件里是 JSON 数组；坏数据按空处理，绝不因此抛异常）。
   static Future<List<String>> readExtras(String providerId) async {
+    {
+      final fb0 = await _fbLoad();
+      final raw0 = fb0[extraSecureKeyFor(providerId)];
+      if (raw0 != null && raw0.trim().isNotEmpty) return _decodeExtras(raw0);
+    }
     try {
       final raw = await _secure.read(key: extraSecureKeyFor(providerId));
       if (raw == null || raw.trim().isEmpty) return <String>[];
@@ -110,11 +259,26 @@ class ProviderKeys {
       return out;
     } catch (e) {
       debugPrint('[dsh-keys] 读备用 Key 失败（按空处理）: $e');
+      {
+        _secureBroken = true;
+        final fb = await _fbLoad();
+        return _decodeExtras(fb[extraSecureKeyFor(providerId)]);
+      }
       return <String>[];
     }
   }
 
   static Future<void> writeExtras(String providerId, List<String> keys) async {
+    final key0 = extraSecureKeyFor(providerId);
+    final clean0 = <String>[];
+    for (final k in keys) {
+      final v = k.trim();
+      if (v.isNotEmpty && !clean0.contains(v)) clean0.add(v);
+    }
+    if (_secureBroken) {
+      await _fbSet(key0, clean0.isEmpty ? null : jsonEncode(clean0));
+      return;
+    }
     try {
       final key = extraSecureKeyFor(providerId);
       final clean = <String>[];
@@ -129,6 +293,8 @@ class ProviderKeys {
       await _secure.write(key: key, value: jsonEncode(clean));
     } catch (e) {
       debugPrint('[dsh-keys] 写备用 Key 失败: $e');
+      _secureBroken = true;
+      await _fbSet(key0, clean0.isEmpty ? null : jsonEncode(clean0));
     }
   }
 

@@ -196,5 +196,32 @@ void main() {
       expect(failed.statusTone, CardStatusTone.err);
       expect(failed.icon, Icons.error_outline);
     });
+
+    testWidgets('已完成但退出码非 0 → 按失败展示（真机上就是这个形状）', (tester) async {
+      // 0.87 真机实测：引擎把「命令非零退出」也报成 completed —— 跑 `exit 7`
+      // 的卡片状态是「已完成」，只有输出尾部留着 `[exit code: 7]`。
+      // 若只在 failed 时取退出码，这个功能在手机上永远不会出现。
+      late CardSpec nonzero;
+      late CardSpec zero;
+      await tester.pumpWidget(MaterialApp(
+        home: Builder(builder: (ctx) {
+          nonzero = toolCardSpec(
+            tool(status: 'completed', output: '(no output)\n[exit code: 7]'),
+            ctx,
+          );
+          zero = toolCardSpec(
+            tool(status: 'completed', output: 'done\nexit code 0'),
+            ctx,
+          );
+          return const SizedBox.shrink();
+        }),
+      ));
+
+      expect(nonzero.statusTone, CardStatusTone.err);
+      expect(nonzero.icon, Icons.error_outline);
+      expect(nonzero.status, '失败 · 退出码 7');
+      expect(zero.statusTone, CardStatusTone.ok, reason: '退出码 0 是成功，不能被误判');
+      expect(zero.status, '已完成');
+    });
   });
 }

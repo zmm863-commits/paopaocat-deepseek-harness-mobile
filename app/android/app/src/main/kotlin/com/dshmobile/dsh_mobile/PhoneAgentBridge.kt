@@ -296,6 +296,50 @@ class PhoneAgentBridge {
                 }
             }
 
+            // 控件快照（0.87 新补）。
+            //
+            // ⚠️ 这条路由**以前只存在于 Dart 侧和文档里**：`PhoneAgentBridge.nodes()`
+            // 一直在 GET /nodes，而这里没有对应分支 → 永远 404、永远返回 null。
+            // 现在真的做出来：先试 uiautomator 的窗口快照（真无障碍节点，带
+            // clickable/text/bounds），拿不到就退回**按 OCR 行**的结构化结果
+            // （来源如实标在 `source` 字段里，不把 OCR 说成无障碍节点）。
+            path.startsWith("/nodes") -> {
+                val snap = try { NodeSnapshot.dump() } catch (e: Throwable) {
+                    android.util.Log.w("DshLocal", "uiautomator dump 失败: ${e.message}")
+                    null
+                }
+                if (snap != null && snap.isNotEmpty()) {
+                    respond(out, 200, "{\"ok\":true,\"source\":\"a11y\",\"count\":" +
+                        snap.size + ",\"nodes\":" + org.json.JSONArray(snap).toString() + "}")
+                } else {
+                    // 退回 OCR：能力弱一些（只有文字和框），但跨 App 通用，
+                    // 而且引擎本来就已经在做 OCR（见 /ocr 路由）。
+                    val png = engineCapture()
+                    val bmp = png?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
+                    val lines = bmp?.let {
+                        try { PhoneAgentOcr.recognize(it) } finally { try { it.recycle() } catch (_: Throwable) {} }
+                    }
+                    if (lines == null) {
+                        respond(out, 502,
+                            "{\"ok\":false,\"error\":\"控件快照与文字识别都没拿到（虚拟屏未建或还没出帧）\"}")
+                    } else {
+                        val arr = org.json.JSONArray()
+                        var n = 0
+                        for (l in lines) {
+                            if (n++ >= 80) break
+                            arr.put(org.json.JSONObject().apply {
+                                put("text", l.text)
+                                put("bounds", org.json.JSONArray(listOf(l.left, l.top, l.right, l.bottom)))
+                                put("cx", l.cx); put("cy", l.cy)
+                                put("source", "ocr")
+                            })
+                        }
+                        respond(out, 200, "{\"ok\":true,\"source\":\"ocr\",\"count\":" +
+                            n + ",\"nodes\":" + arr.toString() + "}")
+                    }
+                }
+            }
+
             path.startsWith("/ocr") || path.startsWith("/find-text") -> {
                 val png = engineCapture()
                 if (png == null) {

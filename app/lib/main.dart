@@ -16,6 +16,8 @@ import 'data/expert_store.dart';
 import 'data/memory_store.dart';
 import 'i18n/dsh_i18n.dart';
 import 'local/android_toolbox.dart';
+import 'local/acp_client.dart';
+import 'local/acp_io.dart';
 import 'local/diagnostics_log.dart';
 import 'data/polli_channel.dart';
 import 'data/zen_channel.dart';
@@ -39,6 +41,154 @@ import 'ui/setup_page.dart';
 // 所以这里显式忽略 unused_element，而不是删掉声明（删了 uiautomator 就读不到文本）。
 // ignore: unused_element
 SemanticsHandle? _semanticsHandle;
+
+/// ⚠️ 临时诊断开关（验完就删）：进程内 node 到底有没有 WebAssembly。
+///
+/// 为什么要问这一句：ACP 一跑就 `dsh: fatal load failure: ReferenceError:
+/// WebAssembly is not defined` —— 那是 undici 的 llhttp（WASM）加载失败。
+/// Bot 页能跑是因为它走的路径不加载 undici；ACP 的模型调用走 undici。
+/// 如果 `--wasm-jitless` 真能给出 WASM 解释器（即 libnode 编进了 DrumBrake），
+/// 那 undici 就能正常用，问题结束；如果给不出，就只能从"拦住 undici"下手。
+const bool _kProbeOhosNodeWasm = false;
+
+/// 开机预热进程内 ACP（暂时关闭，见调用处说明）。
+const bool _kWarmOhosAcp = false; // 2026-11-28 已实测：WASM=undefined（这套 libnode 没编 DrumBrake）
+
+Future<void> _probeOhosNodeWasmOnce() async {
+  if (!_kProbeOhosNodeWasm) return;
+  if (Platform.operatingSystem != 'ohos') return;
+  try {
+    final io = await InprocAcpIo.start(
+      args: <String>[
+        '--jitless',
+        '--wasm-jitless',
+        '-e',
+        'console.log("WASM=" + typeof WebAssembly);'
+            'console.log("FLAGS=" + process.execArgv.join(" "));'
+            'console.log("NODE=" + process.version);',
+      ],
+      env: const <String, String>{},
+    );
+    io.stdoutLines.listen((l) => debugPrint('[ohos-node-probe] $l'));
+    io.stderrLines.listen((l) => debugPrint('[ohos-node-probe:err] $l'));
+    await Future<void>.delayed(const Duration(seconds: 8));
+    await io.close();
+    DiagnosticsLog.add('dsh-ohos-acp', 'WASM 探针已执行（看 hilog 的 [ohos-node-probe] 行）');
+  } catch (e) {
+    DiagnosticsLog.add('dsh-ohos-acp', 'WASM 探针失败：$e');
+  }
+}
+
+/// 鸿蒙：**启动时就**把进程内 node + ACP 拉起来（0.86）。
+///
+/// 为什么值得预热：
+///   * 鸿蒙的 node 在 App 进程内（dlopen 92MB + node::Start），冷启动要好几秒；
+///     首句等到建会话才启动，用户会以为"卡住了"；
+///   * 更要紧的是**诊断**：进程内 node 崩掉时是 native 信号（catch 不到），
+///     只有在启动路径上跑，hilog / 笔迹里才有干净的现场；放到"点发送"那一刻，
+///     现场会被一大堆 UI 日志淹掉。
+///
+/// 失败不影响启动：ACP 起不来时聊天页仍然会自己再试一次（并显示错误）。
+Future<void> _warmOhosAcp(DshRuntime runtime) async {
+  try {
+    if (Platform.operatingSystem != 'ohos') return;
+    if (!AcpClient.kOhosInprocAcpEnabled) return;
+    if (!runtime.hasModelConfig) {
+      DiagnosticsLog.add('dsh-ohos-acp', '预热跳过：还没有模型配置');
+      return;
+    }
+    final sw = Stopwatch()..start();
+    DiagnosticsLog.add('dsh-ohos-acp', '开始预热进程内 node + ACP');
+    await AcpClient.start(
+      runtime: runtime,
+      workspace: '${runtime.filesDir}/workspace',
+      overlayPath: runtime.overlayPath,
+      onLog: (m) => debugPrint('[acp-warm]$m'),
+    );
+    DiagnosticsLog.add('dsh-ohos-acp', '预热完成，耗时 ${sw.elapsedMilliseconds}ms');
+  } catch (e) {
+    DiagnosticsLog.add('dsh-ohos-acp', '预热失败（聊天页会再试一次）：$e');
+  }
+}
+
+/// 读一次进程内 node 的崩溃笔迹，塞进运行日志（仅鸿蒙；见调用处的说明）。
+/// 把一份 node 笔迹的最后一段带进 hilog（真机上 `debugPrint` 会进 hilog），
+/// 同时留一份在 DiagnosticsLog 里，便于用户导出报告时一起带上。
+void _emitNodeTrace(String name, String text) {
+  // 只带最后 4000 字符：前面是 dlopen/环境准备，真正的死因总在末尾。
+  final tail = text.length > 4000 ? text.substring(text.length - 4000) : text;
+  DiagnosticsLog.add('dsh-ohos-node', '[$name 末尾]\n$tail');
+  for (final line in tail.split('\n')) {
+    if (line.trim().isNotEmpty) debugPrint('[ohos-trace:$name] $line');
+  }
+}
+
+Future<void> _harvestOhosNodeTrace(String filesDir) async {
+  try {
+    if (Platform.operatingSystem != 'ohos') return;
+    // ⚠️ 2026-12-01：这里过去是「acp 笔迹不存在就直接 return」——于是 **Bot 那条路
+    // 的崩溃现场永远读不到**（Bot 不写 acp-trace）。改成每个文件各自独立判断。
+    final f = File('$filesDir/logs/ohos-acp-trace.txt');
+    if (f.existsSync()) {
+      final text = f.readAsStringSync();
+      if (text.trim().isNotEmpty) _emitNodeTrace('acp', text);
+    }
+    // 顺便把 Bot 那条路的笔迹也带出来（两份 trace 文件名字不同）。
+    for (final traceName in <String>['dsh-node-trace.log', 'logs/ohos-bot-trace.txt']) {
+      final tf = File('$filesDir/$traceName');
+      if (!tf.existsSync()) continue;
+      final tt = tf.readAsStringSync();
+      if (tt.trim().isEmpty) continue;
+      _emitNodeTrace(traceName, tt);
+    }
+
+    // node 的 stderr（致命错误都在这里）同样只有 App 能读 —— 而且它里面**混着
+    // 整个进程的 stderr**（我们 dup2 是进程级的，Flutter 引擎日志也在里面），
+    // 所以不能只带末尾 4KB（那几乎全是 Flutter 的噪声），要按关键词筛。
+    final candidates = <File>[
+      File('$filesDir/logs/ohos-acp-stderr.log'),
+      File('$filesDir/logs/ohos-acp-stderr.prev.log'),
+    ];
+    for (final f in candidates) {
+      if (!f.existsSync()) continue;
+      final lines = f.readAsStringSync().split('\n');
+      const hints = <String>[
+        'Fatal', 'Check failed', 'SIGABRT', 'OUT OF MEMORY', 'out of memory',
+        'WebAssembly', 'Uncaught', 'dsh:', 'node:internal', 'Error:',
+        'Cannot find', 'Permission denied',
+        // 0.86 追加：查"到底谁在加载 undici"时，这两类行是唯一线索
+        'undici', 'jitless-shim', 'ESM',
+      ];
+      final hits = <String>[];
+      for (final line in lines) {
+        if (line.trim().isEmpty) continue;
+        // Flutter 引擎的日志行有明显的 [INFO:flutter/… 前缀，整类跳过。
+        if (line.contains('flutter/shell') || line.contains('XComFlutter')) {
+          continue;
+        }
+        if (hints.any(line.contains)) hits.add(line.trim());
+      }
+      if (hits.isEmpty) continue;
+      // 头尾各留一段：开头是 shim 的自述（"undici 钩子注册成功/失败"），
+      // 结尾是致命错误；只留末尾会把最关键的"谁在加载 undici"漏掉。
+      final picked = hits.length <= 80
+          ? hits
+          : <String>[
+              ...hits.take(30),
+              '…（省略 ${hits.length - 70} 行）…',
+              ...hits.sublist(hits.length - 40),
+            ];
+      DiagnosticsLog.add(
+          'dsh-ohos-node', '上次 node stderr 关键行（${f.path.split('/').last}）：\n'
+          '${picked.join('\n')}');
+      for (final line in picked) {
+        debugPrint('[ohos-node-stderr] $line');
+      }
+    }
+  } catch (e) {
+    debugPrint('[dsh-boot] 读鸿蒙 node 笔迹失败: $e');
+  }
+}
 
 Future<void> main() async {
   final binding = WidgetsFlutterBinding.ensureInitialized();
@@ -92,7 +242,18 @@ Future<void> main() async {
     final paths = await DshHost.getPaths().timeout(const Duration(seconds: 3));
     final filesDir = paths['filesDir'] as String? ?? '';
     if (filesDir.isNotEmpty) {
+      // 鸿蒙上 flutter_secure_storage 是 unsupported_platform → Key 存不住。
+      // 注入私有目录，让 ProviderKeys 能退回到文件兜底（见那个文件的注释）。
+      ProviderKeys.attachFallbackStore(Directory(filesDir));
       await DiagnosticsLog.init(filesDir: filesDir);
+      // 鸿蒙：把**上一次**进程内 node 的笔迹带进日志（2026-11-28）。
+      //
+      // 为什么需要：native（libnodehost.so）每走一步都往
+      // `<files>/logs/ohos-acp-trace.txt` 追加一行；进程内 node 崩掉时，笔迹断在哪
+      // 一行就是死在哪一步。但那个文件在 App 私有目录里，hdc 读不了、faultlog 也
+      // 没权限 —— 唯一能把它带出来的就是 App 自己：启动时读一次塞进运行日志，
+      // 用户点「导出运行日志」就能把现场发出来。
+      unawaited(_harvestOhosNodeTrace(filesDir));
       // 全新安装就把「免费模型（无需 Key）」登记好（用户 2026-10-16 反馈：
       // 「首次安装后让配置模型，实际免费大模型是可以直接用的」—— 以前它只在用户
       // 手动打开那个开关时才写进 `models.json`，所以首启打开会话看到的是
@@ -471,6 +632,17 @@ class _LocalShellState extends State<LocalShell> {
         await BuiltinSkills.install(runtime.nodeHome);
       } catch (e) {
         debugPrint('[dsh-shell] 安装内置技能失败（不影响启动）: $e');
+      }
+
+      // 鸿蒙：预热进程内 node + ACP（见 [_warmOhosAcp] 的说明）。
+      // ⚠️ node 每进程只能起一次 —— 开探针时就不能再预热，否则探针抢不到。
+      // ⚠️ 2026-11-29：预热**暂时关闭**。它在开机时就把进程内 node 拉起来，
+      // 一旦 ACP 启动崩，表现就是"App 一启动就闪退"，连日志都来不及收割。
+      // 关掉后崩溃只发生在点发送时，重启一次就能把笔迹带出来（见 _harvestOhosNodeTrace）。
+      if (_kProbeOhosNodeWasm) {
+        unawaited(_probeOhosNodeWasmOnce());
+      } else if (_kWarmOhosAcp) {
+        unawaited(_warmOhosAcp(runtime));
       }
 
       // `$DSH_HOME/AGENTS.md` 的受管区块：包含「本机可用的执行环境」说明

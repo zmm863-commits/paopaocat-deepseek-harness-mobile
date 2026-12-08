@@ -53,6 +53,13 @@ class _PhoneAgentConsolePageState extends State<PhoneAgentConsolePage> {
   PhoneAgentHeadless? _info;
   Uint8List? _frame;
 
+  /// 最近一次控件快照（0.87）：元素列表 + **来源**（a11y / ocr）。
+  ///
+  /// 来源必须留着 —— 界面要如实写清"这些是可点元素"还是"这些是认出来的文字"，
+  /// 否则用户会以为 OCR 行也能精确点到不可见的东西上。
+  PhoneAgentSnapshot? _snapshot;
+  bool _snapshotBusy = false;
+
   /// 帧的像素尺寸（从 PNG header 直接读，不解码整张图）。
   (int, int)? _frameSize;
 
@@ -439,6 +446,8 @@ class _PhoneAgentConsolePageState extends State<PhoneAgentConsolePage> {
           const SizedBox(height: DshMetrics.cardGap),
           _previewCard(info),
           const SizedBox(height: DshMetrics.cardGap),
+          _nodesCard(info),
+          const SizedBox(height: DshMetrics.cardGap),
           _appCard(info),
           if (_note != null) ...<Widget>[
             const SizedBox(height: 10),
@@ -814,6 +823,148 @@ class _PhoneAgentConsolePageState extends State<PhoneAgentConsolePage> {
         ],
       ),
     );
+  }
+
+  /// 控件快照卡片（0.87）。
+  ///
+  /// 为什么加它：以前只能在预览图上**按坐标**点 —— 用户得先目测那块按钮的中心在哪，
+  /// 而 Agent 录下来的步骤换台手机就全偏了。有了元素列表就可以「点这一行」，
+  /// 由系统给的 bounds 自己算中心点。
+  ///
+  /// 口径必须如实：标题写明**来源**（无障碍节点 / 文字识别），
+  /// 并在 ocr 时明确说"这些是认出来的文字，不一定能精确点到"。
+  Widget _nodesCard(PhoneAgentHeadless? info) {
+    final bool ready = info?.hasDisplay == true;
+    final snap = _snapshot;
+    final nodes = snap?.nodes ?? const <PhoneAgentNode>[];
+    return _box(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.widgets_outlined, size: 15, color: DshColors.accent),
+              const SizedBox(width: 6),
+              Text(context.tr('屏幕元素'),
+                  style: TextStyle(
+                      color: DshColors.text,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600)),
+            ],
+          ),
+          const SizedBox(height: 8),
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                snap == null
+                    ? context.tr('还没取过快照。取一次就能按元素点，不用目测坐标。')
+                    : (snap.isA11y
+                        ? context.tr('来自系统无障碍节点：{0} 个可点元素', <Object?>['${nodes.length}'])
+                        : context.tr('来自文字识别：{0} 行文字（能点到，但不如无障碍节点准）',
+                            <Object?>['${nodes.length}'])),
+                style: TextStyle(
+                    color: DshColors.textDim, fontSize: 11.5, height: 1.45),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonal(
+              onPressed: (!ready || _snapshotBusy)
+                  ? null
+                  : () => _loadSnapshot(),
+              child: Text(_snapshotBusy
+                  ? context.tr('正在取…')
+                  : context.tr('取快照')),
+            ),
+          ],
+        ),
+        if (nodes.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 8),
+          // 最多列 40 条：再多就变成"另一张屏幕"，翻起来比看预览图还累。
+          for (final n in nodes.take(40))
+            InkWell(
+              onTap: () => _tapNode(n),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 5),
+                child: Row(
+                  children: <Widget>[
+                    Icon(
+                      n.clickable ? Icons.touch_app_outlined : Icons.text_fields,
+                      size: 13,
+                      color: n.clickable ? DshColors.accent : DshColors.textFaint,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        n.displayText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            color: DshColors.text, fontSize: 12, height: 1.3),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text('${n.cx},${n.cy}',
+                        style: TextStyle(
+                            color: DshColors.textFaint,
+                            fontSize: 10.5,
+                            fontFamily: 'monospace')),
+                  ],
+                ),
+              ),
+            ),
+          if (nodes.length > 40)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                context.tr('只列出前 40 个（共 {0} 个）', <Object?>['${nodes.length}']),
+                style: TextStyle(color: DshColors.textFaint, fontSize: 10.5),
+              ),
+            ),
+        ],
+        ],
+      ),
+    );
+  }
+
+  /// 取一次快照。失败**如实说**，不把"取不到"说成"屏幕上没有元素"。
+  Future<void> _loadSnapshot() async {
+    setState(() => _snapshotBusy = true);
+    PhoneAgentSnapshot? snap;
+    try {
+      snap = await _bridge.nodes();
+    } catch (e) {
+      debugPrint('[phone-console] 取快照失败: $e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _snapshotBusy = false;
+      if (snap != null) _snapshot = snap;
+    });
+    if (snap == null) {
+      _toast(context.tr('取不到快照：引擎没连上，或这块屏还没出帧'));
+    } else if (snap.nodes.isEmpty) {
+      _toast(context.tr('这一屏没有可点的元素（可能是空白页或还没渲染完）'));
+    }
+  }
+
+  /// 点一个元素：用它的中心点坐标。
+  Future<void> _tapNode(PhoneAgentNode n) async {
+    final bool ok = await _bridge.tap(n.cx, n.cy);
+    if (!mounted) return;
+    _toast(ok
+        ? context.tr('点了「{0}」', <Object?>[n.displayText])
+        : context.tr('点击失败：引擎没连上'));
+    if (ok && _recording) {
+      setState(() {
+        // 有文字就记成「点文字」（换手机也能用），没文字才退回落坐标。
+        _steps.add(n.text.trim().isEmpty
+            ? <String, dynamic>{'action': 'tap', 'x': n.cx, 'y': n.cy}
+            : <String, dynamic>{'action': 'tapText', 'text': n.displayText});
+      });
+    }
+    // 点完立刻刷新一帧，让预览跟上（否则用户以为没点中）。
+    await _pollFrame();
   }
 
   Widget _appCard(PhoneAgentHeadless? info) {

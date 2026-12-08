@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import '../data/session_capabilities.dart';
 import '../data/agnes_builtin.dart';
 import '../data/configured_models.dart';
+import 'model_overlay_guard.dart';
 import '../data/model_overlay_rules.dart';
 import 'android_toolbox.dart';
 import 'diagnostics_log.dart';
@@ -197,6 +198,28 @@ class DshHost {
       await channel.invokeMethod<bool>('stopSchedulerService');
     } catch (e) {
       debugPrint('[dsh-host] stopSchedulerService 失败: $e');
+    }
+  }
+
+  /// 发一条「这一轮跑完了」的提醒（0.87）。
+  ///
+  /// 只在 App **不在前台**时由会话页调用 —— 用户看着屏幕时再响一声是打扰。
+  /// 刻意不抛异常：没通知权限、ROM 拦截都只返回 false，界面不因此报错
+  /// （提醒是"有更好"，不是"没有就坏"）。
+  static Future<bool> notifySessionDone({
+    required String title,
+    required String body,
+    String tag = '',
+  }) async {
+    try {
+      return await channel.invokeMethod<bool>(
+            'notifySessionDone',
+            <String, dynamic>{'title': title, 'body': body, 'tag': tag},
+          ) ??
+          false;
+    } catch (e) {
+      debugPrint('[dsh-host] notifySessionDone 失败: $e');
+      return false;
     }
   }
 
@@ -541,6 +564,65 @@ class DshHost {
     }
   }
 
+  // ── 进程内 node 的 stdio 通道（0.86，鸿蒙专用）────────────────────
+  //
+  // 鸿蒙没有 execve：node 只能在**本进程**里跑（libnode.so + node::Start）。
+  // 而 ACP 走的是 stdin/stdout 上的 JSON-RPC —— 进程内没有管道给 Dart 读，
+  // 所以原生侧建了一对 socketpair，把一端 dup2 成 node 的 fd0/fd1；
+  // 下面三个就是宿主那一端的口子（读/写/探活）。
+  //
+  // Android 上这些方法**不存在**（原生没实现），因此全部做了 catch，
+  // 失败时返回"空/0/false"，调用方按"没有这条通道"处理。
+
+  /// 启动**进程内** node（鸿蒙）：socketpair 当 stdin/stdout，供 ACP 用。
+  ///
+  /// 与 [nodeReadPipe] 是一组。Android 上原生没有 useSocket 这条分支，
+  /// 调了也不会进入 socket 模式 —— 所以调用方（`InprocAcpIo`）只在鸿蒙上用。
+  ///
+  /// [stderrPath] 在 socket 模式下只接 **stderr**（stdout 是协议流，不能混日志）。
+  static Future<Map<String, dynamic>> startInprocNode({
+    required List<String> args,
+    required Map<String, String> env,
+    String tracePath = '',
+    String stderrPath = '',
+  }) async {
+    final raw = await channel.invokeMethod<Map>('startNode', <String, dynamic>{
+      'args': args,
+      'env': env,
+      'useSocket': true,
+      'stdoutPath': stderrPath,
+      'tracePath': tracePath,
+    });
+    return Map<String, dynamic>.from(raw ?? const <String, dynamic>{});
+  }
+
+  /// 进程内 node 的管道是否已就绪（node 还没起来时 false）。
+  static Future<bool> nodeHasPipe() async {
+    try {
+      return await channel.invokeMethod<bool>('nodeHasPipe') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 读一段（**不保证一整行**：分帧由 Dart 侧拼；没数据返回空串）。
+  static Future<String> nodeReadPipe() async {
+    try {
+      return await channel.invokeMethod<String>('nodeReadPipe') ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// 写一段（调用方自己拼 `\n`）。返回实际写入的字节数。
+  static Future<int> nodeWritePipe(String data) async {
+    try {
+      return await channel.invokeMethod<int>('nodeWritePipe', data) ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
   /// 用系统「保存文件」选择器（SAF，ACTION_CREATE_DOCUMENT）把 App 私有目录里的
   /// 一个文本文件导出到用户选的位置（通常是"下载"）。
   ///
@@ -665,8 +747,26 @@ class DshRuntime {
   /// 调用方式有两条路（都通）：
   ///   * 环境变量 `DSH_ANDROID_FFMPEG` / `AGNES_FFMPEG`（认变量的代码用这个）；
   ///   * 技能脚本里直接写 `ffmpeg ...`（shim 的 prelude 定义了同名 shell 函数）。
-  String get ffmpegBinary => nativeLibDir.isEmpty ? '' : '$nativeLibDir/libffmpeg.so';
-  String get ffprobeBinary => nativeLibDir.isEmpty ? '' : '$nativeLibDir/libffprobe.so';
+  /// 鸿蒙上 ffmpeg **不是可执行文件**，而是进程内库：
+  /// `libohosffmpeg_entry.so`（导出 `ohos_ffmpeg_main`）由 shim 通过 addon 调起。
+  ///
+  /// 但工具箱脚本（edit-image / clip-video / make-narration）在 spawn 之前会
+  /// `existsSync(DSH_ANDROID_FFMPEG)` —— 指到不存在的 `libffmpeg.so` 就直接报
+  /// 「随包的工具损坏」。所以鸿蒙下把这两个变量指到**真实存在的入口库**：
+  /// 文件名里含 ffmpeg/ffprobe，shim 按名字就能认出该走哪条进程内通道。
+  String get ffmpegBinary {
+    if (nativeLibDir.isEmpty) return '';
+    final ohosEntry = '$nativeLibDir/libohosffmpeg_entry.so';
+    if (File(ohosEntry).existsSync()) return ohosEntry;
+    return '$nativeLibDir/libffmpeg.so';
+  }
+
+  String get ffprobeBinary {
+    if (nativeLibDir.isEmpty) return '';
+    final ohosEntry = '$nativeLibDir/libohosffprobe_entry.so';
+    if (File(ohosEntry).existsSync()) return ohosEntry;
+    return '$nativeLibDir/libffprobe.so';
+  }
   String get nativeLibDir => paths['nativeLibDir'] as String? ?? '';
   String get filesDir => paths['filesDir'] as String? ?? '';
   String get dshBin => paths['dshBin'] as String? ?? '';
@@ -689,6 +789,9 @@ class DshRuntime {
 
   /// 执行环境 shim 的落盘位置（由 `AndroidToolbox.install` 从随包资源复制）。
   String get execShimPath => '$filesDir/shims/android-exec-shim.cjs';
+
+  /// 鸿蒙进程内 shell 的落盘路径（见 `assets/toolbox/ohos-inproc-shim.cjs`）。
+  String get ohosInprocShimPath => '$filesDir/shims/ohos-inproc-shim.cjs';
 
   /// 随包工具箱目录（pptx 生成脚本、轮换代理脚本）。
   String get toolboxDir => '$filesDir/toolbox';
@@ -757,6 +860,10 @@ class DshRuntime {
         //   · AGNES_FFMPEG 是桌面端影视工具插件认的名字（它 locate ffmpeg 时**优先**
         //     看这个变量）—— 用同一个名字，两边行为一致，技能脚本不用分平台改。
         if (ffmpegBinary.isNotEmpty) 'DSH_ANDROID_FFMPEG': ffmpegBinary,
+        // 鸿蒙：ffmpeg 不是可执行文件，而是 **进程内库**（dlopen 调 ffmpeg_main）。
+        // 这个变量告诉 shim 去哪里加载 addon；见 assets/toolbox/ohos-inproc-shim.cjs。
+        if (nativeLibDir.isNotEmpty)
+          'DSH_OHOS_FFMPEG_ADDON': '$nativeLibDir/libohosffmpegnode.so',
         if (ffprobeBinary.isNotEmpty) 'DSH_ANDROID_FFPROBE': ffprobeBinary,
         if (ffmpegBinary.isNotEmpty) 'AGNES_FFMPEG': ffmpegBinary,
         // shim 用它做"可写临时目录"（Android 上没有 /tmp）。
@@ -1142,6 +1249,13 @@ class DshRuntime {
     );
     if (subagent.isNotEmpty) buf.write(subagent);
 
+    // 0.86：写新配置**之前**留一份现场（`.prev`），只用于事后排查，不用于回滚。
+    //
+    // 真机事故里最缺的就是这个现场：用户只发来一句"所有模型都不能用"，而坏掉的
+    // 那份 overlay 早被下一次改动覆盖了 —— 只剩一句 `no adapter registered`。
+    ModelOverlayGuard.snapshotPrevious(
+      OverlayPair(filesDir: filesDir, overlayPath: overlayPath),
+    );
     writeStringAtomicSync(File(overlayPath), buf.toString());
     debugPrint(
       // 这里报的是**实际写进去的**厂家数（emittable），不是 config.providers.length
@@ -1294,6 +1408,13 @@ class DshRuntime {
     buf.writeln('  config:');
     buf.writeln("    workspace: ${_yamlStr('$filesDir/workspace')}");
 
+    // 0.86：写新配置**之前**留一份现场（`.prev`），只用于事后排查，不用于回滚。
+    //
+    // 真机事故里最缺的就是这个现场：用户只发来一句"所有模型都不能用"，而坏掉的
+    // 那份 overlay 早被下一次改动覆盖了 —— 只剩一句 `no adapter registered`。
+    ModelOverlayGuard.snapshotPrevious(
+      OverlayPair(filesDir: filesDir, overlayPath: overlayPath),
+    );
     writeStringAtomicSync(File(overlayPath), buf.toString());
     debugPrint('[dsh-runtime] 已写最小 overlay（权限预设 danger-full-access）');
   }

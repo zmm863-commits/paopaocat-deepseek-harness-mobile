@@ -26,6 +26,20 @@ class AndroidToolbox {
   /// 资源路径 → 目标相对路径（相对 `filesDir`）。
   static const Map<String, String> assets = <String, String>{
     'assets/toolbox/android-exec-shim.cjs': 'shims/android-exec-shim.cjs',
+    // 鸿蒙专用：**进程内 shell**（不 spawn 任何外部程序）。
+    // 必须排在 android-exec-shim **之后** --require —— 后者把 bash 改写成
+    // /system/bin/sh（Android 可行），本文件再把 spawn 整个换掉（鸿蒙没有 execve）。
+    'assets/toolbox/ohos-inproc-shim.cjs': 'shims/ohos-inproc-shim.cjs',
+    // worker 引导文件：进程内执行器在 **worker_threads** 里跑脚本，靠 worker 的
+    // exit 事件拿到"真的干完了"（主线程 import 拿不到，见 shim 里的长注释）。
+    'assets/toolbox/ohos-inproc-worker.mjs': 'shims/ohos-inproc-worker.mjs',
+    // 鸿蒙（jitless）用的 **undici 替代实现**：undici 8 发请求时会
+    // `new WebAssembly.Module(llhttp)`（client-h1.js:100，无 try/catch），而鸿蒙
+    // 只能 --jitless → WebAssembly undefined → 进程 abort → App 闪退。
+    // 这三份会被复制到 <runtime>/node_modules/undici（见 BotServer.ensureUndiciStubPackage）。
+    'assets/toolbox/ohos-undici-shim/package.json': 'toolbox/ohos-undici-shim/package.json',
+    'assets/toolbox/ohos-undici-shim/index.cjs': 'toolbox/ohos-undici-shim/index.cjs',
+    'assets/toolbox/ohos-undici-shim/index.mjs': 'toolbox/ohos-undici-shim/index.mjs',
     'assets/toolbox/make-pptx.mjs': 'toolbox/make-pptx.mjs',
     // PPT 的**排版引擎**（2026-10-16）：`make-pptx.mjs` 用 `import './pptx-design.mjs'`
     // 引它 —— 所以必须落在**同一个目录**里；少一个文件，会话里跑 make-pptx 会

@@ -785,6 +785,14 @@ class MainActivity : FlutterActivity() {
                         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                         result.success(nm.areNotificationsEnabled())
                     }
+                    // 「这一轮跑完了」的一次性提醒（0.87）。与常驻通知是两条渠道，
+                    // 见 DshSessionNotify 顶部注释。发不出去不报错，返回 false 由界面决定怎么说。
+                    "notifySessionDone" -> {
+                        val title = call.argument<String>("title") ?: "会话已完成"
+                        val body = call.argument<String>("body") ?: ""
+                        val tag = call.argument<String>("tag") ?: ""
+                        result.success(DshSessionNotify.notify(this, title, body, tag))
+                    }
                     // ---- 系统日历：定时任务 → 系统日历事件（见 SystemCalendar.kt）----
                     // 现状：能不能写 / 有没有可写日历。
                     "calendarStatus" -> {
@@ -2567,7 +2575,33 @@ class MainActivity : FlutterActivity() {
             // 在此之前 deviceInfo 缺这两项，只能让用户手动填 —— 补上后自动匹配。
             "totalRamGb" to totalRamGb(),
             "soc" to socName(),
+            // 0.86：WebView 版本。0.85 那次「老系统 WebView 打不开 Bot 页的
+            // 选择工作区目录」（AbortSignal.any is not a function）只能从 stderr
+            // 反推，而用户根本不知道"WebView 也有版本"、更不会去查。
+            "webViewVersion" to webViewVersion(),
         )
+    }
+
+    /**
+     * 当前 WebView 的包名与版本（0.86 加，只为诊断报告服务）。
+     *
+     * 为什么值得单独占一行：国产 ROM 的 WebView 常年冻结在老版本，而 Bot 页 /
+     * 设计台是**在 WebView 里跑网页**的 —— 网页用到的新 API 一缺，报错千奇百怪
+     * （`AbortSignal.any is not a function` 那种）。报告里有版本号，才判得出
+     * "是这台机器的 WebView 太老"还是"我们的代码写错了"。
+     *
+     * 取不到时**如实返回空串**（不编 "unknown"）：某些设备根本没有 WebView 提供者。
+     */
+    private fun webViewVersion(): String = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val pkg = WebView.getCurrentWebViewPackage()
+            if (pkg == null) "" else "${pkg.packageName} ${pkg.versionName ?: ""}".trim()
+        } else {
+            ""
+        }
+    } catch (e: Throwable) {
+        Log.w(TAG, "读 WebView 版本失败：${e.message}")
+        ""
     }
 
     /** 物理内存总量（GB）。**不是"可用内存"** —— 能不能装下模型看的是总量。 */

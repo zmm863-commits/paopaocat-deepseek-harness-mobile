@@ -1,7 +1,13 @@
 allprojects {
     repositories {
+        // 国内镜像放最前（0.87）：Flutter 的插件子项目（:file_picker 这些）走的就是
+        // 这张列表，官方 repo.maven.apache.org 国内实测约 2 KB/s —— 构建表现为
+        // "CPU 缓慢递减、gradle-home 不涨、daemon 日志十几分钟不动"，看着像死锁，
+        // 其实是网络卡死。阿里云实测约 8 MB/s。官方仓库留在后面作兜底。
+        maven { url = uri("https://maven.aliyun.com/repository/public") }
+        maven { url = uri("https://maven.aliyun.com/repository/google") }
         google()
-        mavenCentral()
+        // 不写 mavenCentral()：理由见 settings.gradle.kts 同名注释（官方源国内 40 KB/s）。
         // 免装 Shizuku 那条路要用 libadb-android（adb 协议 + 无线调试配对），
         // 它只发在 JitPack 上。双许可 GPL-3.0 / Apache-2.0，我们按 Apache-2.0 用。
         maven { url = uri("https://jitpack.io") }

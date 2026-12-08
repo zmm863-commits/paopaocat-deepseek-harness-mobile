@@ -243,7 +243,14 @@ export function scanFile(file) {
     if (shouldSkip(file, key)) continue;
     // 已经被 tr() 包过的跳过 —— 有这一步脚本才能重复跑（否则第二次会包成
     // `context.tr(context.tr('设置'))`，而那是能编译通过的，肉眼极难发现）。
-    const before = src.slice(Math.max(0, g.start - 24), g.start);
+    // 0.86：锚点窗口 24 → 64 字符。
+    //
+    // 为什么改：`tr(` 与字符串之间**允许换行**，而源码缩进到这里通常已经 20+
+    // 空格 —— 24 字符的窗口只够放下缩进和一个 `(`，`tr` 本身被切在窗口外，
+    // 于是这条文案**静默地不进表**（切英/日/韩就露中文，且不报错）。
+    // 实测把窗口放宽到 64 之后，全仓多出 7 条这类"永远翻不了"的 UI 文案。
+    // 64 仍然很短，不会把上一行的 `tr(` 误认成这一行的锚点。
+    const before = src.slice(Math.max(0, g.start - 64), g.start);
     if (/(?:context\.)?tr\(\s*$/.test(before)) continue;
     const line = src.slice(0, g.start).split('\n').length;
     res.push({ file, start: g.start, end: g.end, key, args, line });

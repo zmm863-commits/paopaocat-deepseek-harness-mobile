@@ -77,109 +77,13 @@ class _AppShellState extends State<AppShell> {
   /// 回到原处。恢复在 [initState] 里做（那时才有 widget.appSettings）。
   int _index = 0;
 
-  /// 页面控制器：**滑动切页的动画**靠它。
+  /// 页面控制器：底部标签切换时的**翻页动画**靠它。
   ///
-  /// 用户反馈「左右滑动切换页面太生硬，要有翻页效果」—— 原先的做法是
-  /// `GestureDetector(onHorizontalDragEnd)` + `IndexedStack`：手指拖动时页面
-  /// 纹丝不动，一松手**瞬间**跳到目标页。换成 [PageView] 之后，手指拖动页面
-  /// 会跟着走、松手按惯性/弹簧弹到目标页 —— 这才是"翻页"。
+  /// 0.86 起它**只**由代码驱动（见 [_goToTab] 的 `animateToPage` /
+  /// `jumpToPage`）：左右滑动切页的整套手势已按用户要求删掉 ——
+  /// 为什么删、删了哪些，见 `body` 上方那段说明。
   late final PageController _pageController =
       PageController(initialPage: _index);
-
-  /// 屏幕左右各留多少像素**不响应**水平拖动 —— 让给系统的边缘返回手势。
-  ///
-  /// 32dp 是经验值：各家 Android 的边缘返回热区通常 16~24dp，留 32 能盖住，
-  /// 又不至于把可用于翻页的区域压得太窄。
-  static const double _edgeGutter = 32;
-
-  /// 按下时的像素位置（松手时据此把页面弹到最近的整数页）。
-  double? _dragOriginPixels;
-
-  void _onPageDragStart(DragStartDetails _) {
-    if (!_pageController.hasClients) return;
-    _dragOriginPixels = _pageController.position.pixels;
-  }
-
-  /// 跟手：手指往左划 → 看下一页 → 内容整体左移（pixels 增大）。
-  void _onPageDragUpdate(DragUpdateDetails d) {
-    if (_dragOriginPixels == null || !_pageController.hasClients) return;
-    final pos = _pageController.position;
-    pos.jumpTo((pos.pixels - d.delta.dx).clamp(0.0, pos.maxScrollExtent));
-  }
-
-  void _onPageDragEnd(DragEndDetails d) {
-    _dragOriginPixels = null;
-    if (!_pageController.hasClients) return;
-    final pos = _pageController.position;
-    final w = pos.viewportDimension;
-    if (w <= 0) return;
-
-    final current = pos.pixels / w;
-    final vx = d.velocity.pixelsPerSecond.dx;
-
-    // 用户反馈「左右滑动丝滑一点」。原来的实现有两个"发涩"的点：
-    //   ① **完全忽略甩动速度** —— 快速一甩只划过去 30% 也会被弹回来，
-    //      必须老老实实拖过一半才翻页（这是最明显的"不跟手"）；
-    //   ② 动画时长**写死 260ms** —— 只差一点点也要等 260ms，显得拖沓。
-    //
-    // 现在：超过阈值就算"甩动"，按方向直接翻一页；否则按距离取最近页。
-    // 时长按**剩余距离**算（越近越干脆），并保留减速曲线让停下来的感觉自然。
-    // ⚠️ 2026-10-20（用户：滑动切换页面太敏感，尤其在 Bot 页一不小心就滑到别的页签）：
-    //   原来只要**手指往某个方向动了一点**就算翻页（`current < _index` 就判右侧滑），
-    //   而 Bot 页是个网页，横滑手势本来就在用 —— 轻轻一碰就切页。
-    //   现在两个门槛**都要**满足其一才翻页：
-    //     * 甩得够快（900 px/s，原来 300）；
-    //     * 或者**真的拖出去** ≥28% 屏宽（原来 0，动一点就算）。
-    const flingVelocity = 900.0;
-    const minDragFraction = 0.28;
-    // 方向判据（`current` 是"第几页"的小数形式；手指**向右**拖会让它**变小**）：
-    //   * 向右拖/向右甩 → **上一页**；
-    //   * 向左拖/向左甩 → 下一页。
-    //
-    // ⚠️ 2026-10-12 用户先提「向右滑不能一下就滑到首页」，我照那句改成了"右滑回首页"；
-    //    他随后更正：**「搞错了，我的意思是右滑到上一个页面」** —— 所以这里保持
-    //    **一页一页**（这也是 0.71 的行为），不跳首页。
-    //
-    // 顺手修掉一个真边界：原来右滑算的是 `current.ceil() - 1`，
-    // 而 `current` 是**手指当前位置**的小数页号 —— 比如停在第 3 页、手指只拖了 40%
-    // （current=3.4）再甩一下，`ceil(3.4)-1 = 3` → **原地不动**（"甩了却没反应"）。
-    // 现在按**落定的页号 `_index`** 算，一次手势就稳定地前进/后退一页。
-    // `dx > 0` = 手指往**下一页**方向拖出去了这么多（以"页"为单位）。
-    final dx = current - _index;
-    final farEnough = dx.abs() >= minDragFraction;
-    final swipedLeft = vx < -flingVelocity || (dx > 0 && farEnough);
-    final swipedRight = vx > flingVelocity || (dx < 0 && farEnough);
-
-    var target = current.round();
-    if (swipedLeft) {
-      target = _index + 1;
-    } else if (swipedRight) {
-      target = _index - 1;
-    } else {
-      // 两个门槛都没过 → **弹回原页**（这就是"误触不再切页"的关键）。
-      target = _index;
-    }
-    target = target.clamp(0, _pageTicks.length - 1);
-    // 记住停在哪一页（取图/重建后能回到原处）。
-    widget.appSettings.setLastTab(target);
-
-    final distance = (target * w - pos.pixels).abs();
-    final ms = (90 + (distance / w) * 170).round().clamp(110, 260);
-    // 无论有没有换页，都要**弹到整数页** —— 否则会卡在两页中间。
-    _pageController.animateToPage(
-      target,
-      duration: Duration(milliseconds: ms),
-      curve: Curves.easeOutCubic,
-    );
-    if (target != _index) {
-      debugPrint('[dsh-nav] swipe -> ${DshBottomNav.items[target].label} '
-          '($target, vx=${vx.round()}, ${ms}ms)');
-      setState(() {
-        _index = target;
-        _pageTicks[target]++;
-      });
-    }
-  }
 
   /// **所有会话进程的持有者**（见 `lib/state/session_registry.dart`）。
   ///
@@ -376,7 +280,8 @@ class _AppShellState extends State<AppShell> {
     // 用户 2026-10-12 报的"跳转到本地会话"就是这么来的。
     // 「后台运行」默认开（2026-11-02）：装完就有效，不用用户先去设置里找开关。
     // 放在第一帧之后 —— 起前台服务会碰通知栏，别和首帧渲染抢。
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncBackgroundKeepAlive());
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _syncBackgroundKeepAlive());
 
     WidgetsBinding.instance.addPostFrameCallback((_) => _restoreNavOnce());
     // 把"返回手势/返回键该不该退"接上原生通道（用户第 10 条）。
@@ -607,8 +512,8 @@ class _AppShellState extends State<AppShell> {
         sessionListFor: () async {
           try {
             if (!_ws.indexLoaded) {
-              await _ws.refreshIndex(
-                  () => listPersistedSessions(runtime: _runtime));
+              await _ws
+                  .refreshIndex(() => listPersistedSessions(runtime: _runtime));
             }
           } catch (e) {
             debugPrint('[dsh-nav] 抽屉刷新会话索引失败：$e');
@@ -892,62 +797,37 @@ class _AppShellState extends State<AppShell> {
       },
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        // 左右滑动切页 = **跟手翻页 + 边缘让位**。
+        // 切页**只**靠底部标签（0.86 起「左右滑动切换页面」整功能删除）。
         //
-        // 为什么不是直接用 PageView 自带手势（0.18 早期这么做过，翻车了）：
-        // PageView 会把**屏幕最边缘**的水平滑动也吃掉，而那里本该归系统的边缘
-        // 返回手势。结果是 —— 中间几页从边缘滑会变成"切页"，只有滑到最后一页
-        // （没得可切了）手势才漏给系统、才触发返回。
-        // 用户反馈的原话就是「只有最后一页，才能双滑退出」。
+        // 用户反馈「普遍反映左右滑动不好用」。它和页面内容自己的横滑天生抢手势：
+        // Bot 页是网页、卡片/表格本身能横滑 —— 轻轻一碰就切页，或者想横滑内容
+        // 却被整页切走。这个功能从 0.18 起调过四轮（跟手拖动、边缘让位、
+        // 甩动阈值、默认关闭），每轮都在调"多大力气才算切页"，而根子是
+        // "这个手势不该由壳层来抢"。所以按用户要求直接删：
+        //   * 不再盖拖动手势层 → 页面里所有横滑都归内容自己；
+        //   * PageView 仍是 NeverScrollableScrollPhysics，只在 [_goToTab] 里由代码
+        //     播翻页动画（点底部标签的观感不变）；
+        //   * 设置页那个开关一起删掉 —— 没有功能就不该留点了没反应的开关。
         //
-        // 现在改成：
-        //   * PageView 自己**不吃手势**（NeverScrollableScrollPhysics）；
-        //   * 中间区域盖一层拖动手势，左右各留 [_edgeGutter] 让给系统；
-        //   * 拖动时手动驱动 controller —— 所以**仍然跟手**；松手弹到最近页（有动画）。
-        //
-        // 另外每页都套了 [_KeepAlive]：PageView 默认只保活当前页附近，
-        // 而壳层原先用 IndexedStack 是**全部**保活的（专家库、滚动位置、
-        // 资料库扫描结果都靠这个）。
-        body: Stack(
+        // 每页都套了 [_KeepAlive]：PageView 默认只保活当前页附近，而壳层原先用
+        // IndexedStack 是**全部**保活的（专家库、滚动位置、资料库扫描结果都靠这个）。
+        body: PageView(
+          controller: _pageController,
+          physics: const NeverScrollableScrollPhysics(),
+          onPageChanged: (i) {
+            // 只在代码驱动的动画落位后同步状态。这里**只更新状态、不驱动
+            // controller**，否则会和 [_goToTab] 互相触发。
+            if (i == _index) return;
+            debugPrint(
+                '[dsh-nav] settle -> ${DshBottomNav.items[i].label} ($i)');
+            setState(() {
+              _index = i;
+              _pageTicks[i]++;
+            });
+            widget.appSettings.setLastTab(i);
+          },
           children: <Widget>[
-            PageView(
-              controller: _pageController,
-              physics: const NeverScrollableScrollPhysics(),
-              onPageChanged: (i) {
-                // 手指/动画落位后同步状态。这里**只更新状态、不驱动 controller**，
-                // 否则会和 [_goToTab] 互相触发。
-                if (i == _index) return;
-                debugPrint(
-                    '[dsh-nav] swipe -> ${DshBottomNav.items[i].label} ($i)');
-                setState(() {
-                  _index = i;
-                  _pageTicks[i]++;
-                });
-                // 滑动切页也要记住（与 [_goToTab] 一致）。
-                widget.appSettings.setLastTab(i);
-              },
-              children: <Widget>[
-                for (final p in pages) _KeepAlive(child: p),
-              ],
-            ),
-            // 可拖动层：左右各留出 [_edgeGutter]，让系统边缘返回手势照常工作。
-            Positioned.fill(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: _edgeGutter),
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  // 「设置 → 外观 → 左右滑动切换页面」关掉时**完全不接**手势：
-                  // 传 null（而不是在回调里 return），这个 GestureDetector 就彻底不参与
-                  // 手势竞争，网页/列表自己的横滑不会被它吃掉。
-                  onHorizontalDragStart:
-                      widget.appSettings.swipeSwitch ? _onPageDragStart : null,
-                  onHorizontalDragUpdate:
-                      widget.appSettings.swipeSwitch ? _onPageDragUpdate : null,
-                  onHorizontalDragEnd:
-                      widget.appSettings.swipeSwitch ? _onPageDragEnd : null,
-                ),
-              ),
-            ),
+            for (final p in pages) _KeepAlive(child: p),
           ],
         ),
         bottomNavigationBar: Column(
@@ -1164,10 +1044,12 @@ Future<void> applyModelSelection({
   required DshRuntime runtime,
   required ModelStore models,
   required FlutterSecureStorage secure,
+
   /// 会话里要不要激活 AnySearch 的搜索后端（**只在运行时真有那个插件时才为 true**，
   /// 见 `DshRuntime.runtimeHasAnysearchPlugin`）。默认 false = 保守：老运行包上
   /// 引用不存在的插件会让会话起不来。
   bool nativeWebSearch = false,
+
   /// 子智能体是否提供（出厂提供）。
   bool subagentEnabled = true,
   String? subagentProvider,

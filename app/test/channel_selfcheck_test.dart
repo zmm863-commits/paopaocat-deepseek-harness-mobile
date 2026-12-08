@@ -91,7 +91,14 @@ void main() {
   });
 
   test('「一键发给开发者」三件都在：写日志 + 生成报告 + 拉起分享', () {
-    final src = File('lib/ui/pages/settings_tab.dart').readAsStringSync();
+    // ⚠️ 读**整个 library**：设置页 0.87 拆成了 part 文件（检查更新 / 图形视频模型），
+    // 只读 settings_tab.dart 会漏掉被搬走的代码 —— 那时候这条断言会以
+    // "字符串找不到"红掉，看起来像功能被删了，其实只是搬了家。
+    final src = <String>[
+      'lib/ui/pages/settings_tab.dart',
+      'lib/ui/pages/settings/update_section.dart',
+      'lib/ui/pages/settings/media_models_section.dart',
+    ].where((p) => File(p).existsSync()).map((p) => File(p).readAsStringSync()).join('\n');
     if (!src.contains('_runSelfCheck')) {
       markTestSkipped('源码读取不完整（并发编辑中），跳过');
       return;

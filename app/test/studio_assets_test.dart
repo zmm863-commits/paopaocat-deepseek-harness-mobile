@@ -84,5 +84,26 @@ void main() {
         reason: 'pubspec 里声明了磁盘上不存在的目录（产物重建后残留）：\n'
             '  ${stale.join('\n  ')}');
   });
+
+  // ⚠️ 2026-11-26 真机事故：Next 导出的产物里带着 GitHub Pages 用的 `.nojekyll`（0 字节）。
+  //    Flutter 的 AssetManifest **会把它列进来**，但打包时**不拷** →
+  //    `rootBundle.load` 抛「Unable to load asset: assets/studio/.nojekyll」，
+  //    「APP界面设计台」整页打不开（用户可见症状：一句"打不开"+ 重试按钮）。
+  //    产物里不许有 dotfile；studio_server 里另有一层跳过兜底。
+  test('产物里不许有 dotfile（.nojekyll 之类会让整页打不开）', () {
+    final offenders = <String>[];
+    for (final rootPath in studioRoots) {
+      final dir = Directory(rootPath);
+      if (!dir.existsSync()) continue;
+      for (final f in dir.listSync(recursive: true).whereType<File>()) {
+        final name = f.uri.pathSegments.last;
+        if (name.startsWith('.')) offenders.add(f.path);
+      }
+    }
+    expect(offenders, isEmpty,
+        reason: '这些 dotfile 会被 AssetManifest 列出来但打不进包，导致整页加载失败：\n'
+            '  ${offenders.join('\n  ')}\n'
+            '修法：把它们从产物里删掉（GitHub Pages 的 .nojekyll 随包没有意义）');
+  });
   }
 }

@@ -12,7 +12,7 @@ import '../../i18n/dsh_i18n.dart';
 import '../cards/card_renderer.dart';
 import '../cards/card_schema.dart';
 
-enum ChatRole { user, assistant, thought, tool }
+enum ChatRole { user, assistant, thought, tool, note }
 
 /// 消息流里的一条。字段沿用改造前的结构（工具调用那几项一个没动），
 /// 只是搬到了一个独立文件里，方便新增产物卡片而不把 chat_page 撑爆。
@@ -21,6 +21,7 @@ class ChatMsg {
     required this.text,
     required this.role,
     this.failed = false,
+    this.interrupted = false,
     this.detail,
     this.toolId,
     this.toolTitle,
@@ -34,6 +35,13 @@ class ChatMsg {
   String text;
   final ChatRole role;
   final bool failed;
+
+  /// 这条回答**没有写完**（断线 / 两次重试都失败时，把中断前已显示的部分放回来）。
+  ///
+  /// 与 [failed] 的区别：[failed] 是"这轮彻底没成功"的结论气泡；
+  /// [interrupted] 是"你刚才看到的这些字是真的，但它没说完"——
+  /// 内容是**可信的**，只是不完整，所以要在正文上标注，不能当成错误丢掉。
+  final bool interrupted;
 
   /// 思考块**开始**的时刻（只有 thought 消息有值）。
   ///
@@ -173,6 +181,10 @@ class MessageStream extends StatelessWidget {
               streaming: running && i == messages.length,
             ),
           ChatRole.tool => ToolCallCard(msg: msg),
+          // 审批痕迹（0.87）：Agent 请求执行的操作，用户拒了还是放行了，
+          // 在会话流里留**一行安静的小字** —— 以前这个决定发完就没了，
+          // 事后回看会话，完全看不出某一步为什么没执行。
+          ChatRole.note => _NoteRow(text: msg.text),
           ChatRole.user => _UserBubble(
               msg: msg,
               onCopy: onCopy,
@@ -337,13 +349,19 @@ class _UserBubble extends StatefulWidget {
 class _UserBubbleState extends State<_UserBubble> {
   bool _expanded = false;
 
+  /// 是否处于「选择文字」模式（0.86 新增，见 [_SelectHint] 的说明）。
+  ///
+  /// 置 true 时正文换成 [SelectionArea]，长按可以拖选**部分**文字、再用系统的
+  /// 「复制」；点「完成」退回普通 [Text]，长按重新归我们的菜单。
+  bool _selecting = false;
+
   /// 超过这个长度才给「展开」（设计稿里短消息没有展开按钮）
   static const int _collapseThreshold = 90;
 
   /// 折叠时显示的行数。设计稿 page-02 的样例长消息折叠后正好 5 行正文。
   static const int _collapsedLines = 5;
 
-  /// 长按弹出的菜单：复制 / 引用 / 编辑后重发（每一项都可选，见字段注释）。
+  /// 长按弹出的菜单：复制 / 选择文字 / 引用 / 编辑后重发（每一项都可选）。
   void _showMenu(BuildContext context, String text) {
     showMsgActionMenu(context, <MsgAction>[
       if (widget.onCopy != null)
@@ -352,6 +370,18 @@ class _UserBubbleState extends State<_UserBubble> {
           label: context.tr('复制'),
           onTap: () => copyWithSnack(context, text),
         ),
+      // 0.86 用户要求：「会话复制不能节选复制」。
+      //
+      // 「复制」永远是**整条**（老行为不能动：引用/编辑后重发都按整条走）；
+      // 要节选就进这个模式 —— 折着的消息先展开，不然只能选到看得见的几行。
+      MsgAction(
+        icon: Icons.text_fields,
+        label: context.tr('选择文字'),
+        onTap: () => setState(() {
+          _selecting = true;
+          _expanded = true;
+        }),
+      ),
       if (widget.onQuote != null)
         MsgAction(
           icon: Icons.format_quote,
@@ -375,11 +405,13 @@ class _UserBubbleState extends State<_UserBubble> {
         widget.onQuote != null ||
         widget.onEditResend != null;
 
-    // 长按归**这个** GestureDetector —— 正文里不能再放 SelectionArea，
-    // 它会赢下手势竞技场（2026-11-16 真机实测，见下面正文处的说明）。
+    // 长按归**这个** GestureDetector —— 平时正文是普通 Text，
+    // 只有「选择文字」模式下才换成 SelectionArea（它会赢下手势竞技场，
+    // 2026-11-16 真机实测），那时这里必须把长按让出去。
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onLongPress: canMenu ? () => _showMenu(context, text) : null,
+      onLongPress:
+          (canMenu && !_selecting) ? () => _showMenu(context, text) : null,
       child: Container(
         width: double.infinity,
       // 设计稿：用户消息末行 785~842 → 下方 `展开√` 885~938，
@@ -392,23 +424,30 @@ class _UserBubbleState extends State<_UserBubble> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // ⚠️ **不要**再套 SelectionArea / SelectableText（2026-11-16 改）。
+          // 平时是普通 [Text] —— **不要**常开 SelectionArea / SelectableText
+          // （2026-11-16 真机实测）：它会赢下手势竞技场，长按弹的是系统
+          // Cut/Copy/Paste 菜单，我们自己的菜单根本不出现。
           //
-          // 原来这里用 SelectionArea 让正文可选中复制。但实测：外层的
-          // `GestureDetector.onLongPress` **抢不过** SelectionArea —— 长按弹出的是
-          // Android 系统的 Cut/Copy/Paste/Select all 菜单，我们自己的菜单根本不出现。
-          //
-          // 用户要的是「长按出菜单」（复制 / 引用 / 重新回答 / 编辑后重发），
-          // 所以这里退回普通 Text：长按归菜单，复制整条由菜单第一项负责。
-          // 代价：不能再长按拖选部分文字 —— 这个退路用菜单的「复制」补上了。
-          Text(
-            text,
-            maxLines: (!_expanded && needCollapse) ? _collapsedLines : null,
-            overflow:
-                (!_expanded && needCollapse) ? TextOverflow.ellipsis : null,
-            style:
-                TextStyle(color: DshColors.text, fontSize: 13.5, height: 1.5),
-          ),
+          // 0.86 补上「节选复制」：菜单里点「选择文字」→ [_selecting] 置 true →
+          // 这里换成可选区，长按拖选部分文字、再用系统的「复制」；点「完成」退回。
+          // 两套能力都在，且同一时刻只有一套参与手势竞争。
+          if (_selecting)
+            _SelectableBody(
+              text: text,
+              style:
+                  TextStyle(color: DshColors.text, fontSize: 13.5, height: 1.5),
+            )
+          else
+            Text(
+              text,
+              maxLines: (!_expanded && needCollapse) ? _collapsedLines : null,
+              overflow:
+                  (!_expanded && needCollapse) ? TextOverflow.ellipsis : null,
+              style:
+                  TextStyle(color: DshColors.text, fontSize: 13.5, height: 1.5),
+            ),
+          if (_selecting)
+            _SelectHint(onDone: () => setState(() => _selecting = false)),
           if (needCollapse)
             Semantics(
               button: true,
@@ -439,6 +478,63 @@ class _UserBubbleState extends State<_UserBubble> {
         ],
       ),
       ), // ← GestureDetector（长按菜单）收口
+    );
+  }
+}
+
+/// 「选择文字」模式下的正文：真的可选、可拖选**部分**文字。
+///
+/// 为什么单独抽出来：用户气泡与 AI 回答两处都要，而"进模式才可选"这条规则
+/// 必须两边一致 —— 散在两边迟早改一处漏一处（与 `copyWithSnack` 同一个理由）。
+///
+/// 选完用**系统**的「复制」（Android 的文本选择工具栏）：复制的是用户真正选中
+/// 的那一段，不是我们猜的范围。
+class _SelectableBody extends StatelessWidget {
+  const _SelectableBody({required this.text, required this.style});
+
+  final String text;
+  final TextStyle style;
+
+  @override
+  Widget build(BuildContext context) => SelectionArea(
+        child: Text(text, style: style),
+      );
+}
+
+/// 「选择文字」模式下的提示条 + 退出按钮。
+///
+/// 为什么必须有显式的「完成」：进入这个模式后长按归系统选区，我们自己的菜单
+/// 弹不出来 —— 没有出口的话，用户就被困在"只能选字"的状态里。
+class _SelectHint extends StatelessWidget {
+  const _SelectHint({required this.onDone});
+
+  final VoidCallback onDone;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(
+        children: <Widget>[
+          Expanded(
+            child: Text(
+              context.tr('按住文字拖动选择，再点系统的「复制」'),
+              style: TextStyle(
+                  color: DshColors.textFaint, fontSize: 11, height: 1.4),
+            ),
+          ),
+          TextButton(
+            onPressed: onDone,
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              minimumSize: const Size(0, 26),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: Text(context.tr('完成'),
+                style: TextStyle(color: DshColors.accent, fontSize: 12)),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -541,9 +637,13 @@ class _ThoughtRowState extends State<_ThoughtRow> {
   }
 
   /// 正文。流式时套一层底部渐隐（见 [_BottomFade]）。
+  ///
+  /// **尾随空白一律去掉**（2026-12-08，0.87）：模型吐思考内容时常以空行收尾，
+  /// 展开后底下会多出一截空白，看起来像"内容没说完"。流式期间也照此处理 ——
+  /// 尾随空白在任何时刻都没有信息量，等结算再删只会让中途的观感更差。
   Widget _body(BuildContext context, String text, bool showAll) {
     final t = Text(
-      text,
+      text.trimRight(),
       maxLines: showAll ? null : _collapsedLines,
       overflow: showAll ? null : TextOverflow.ellipsis,
       style: TextStyle(
@@ -722,6 +822,10 @@ class _AssistantBlock extends StatefulWidget {
 class _AssistantBlockState extends State<_AssistantBlock> {
   bool _expanded = false;
 
+  /// 是否处于「选择文字」模式（0.86 新增，与 [_UserBubbleState] 同一套做法：
+  /// 只有进模式才把正文换成 [SelectionArea]，平时长按仍归我们的菜单）。
+  bool _selecting = false;
+
   /// 「技术细节」是否展开（默认收起 —— 用户不想一进来就看见报错原文）。
   bool _detailOpen = false;
 
@@ -729,7 +833,7 @@ class _AssistantBlockState extends State<_AssistantBlock> {
   static const int _collapseThreshold = 220;
   static const int _collapsedLines = 8;
 
-  /// 长按弹出的菜单：复制 / 引用 / 重新回答（每一项都可选）。
+  /// 长按弹出的菜单：复制 / 选择文字 / 引用 / 重新回答（每一项都可选）。
   void _showMenu(BuildContext context, String text) {
     showMsgActionMenu(context, <MsgAction>[
       if (widget.onCopy != null)
@@ -738,6 +842,15 @@ class _AssistantBlockState extends State<_AssistantBlock> {
           label: context.tr('复制'),
           onTap: () => copyWithSnack(context, text),
         ),
+      // 0.86：AI 回答常常很长，用户要节选其中一段（贴给别人看 / 喂给别的模型）。
+      MsgAction(
+        icon: Icons.text_fields,
+        label: context.tr('选择文字'),
+        onTap: () => setState(() {
+          _selecting = true;
+          _expanded = true;
+        }),
+      ),
       if (widget.onQuote != null)
         MsgAction(
           icon: Icons.format_quote,
@@ -773,7 +886,7 @@ class _AssistantBlockState extends State<_AssistantBlock> {
       children: [
         // 皮肤是运行时变量：这里不能 const（const 实例换肤时会被原样复用、颜色不刷新）
         // ignore: prefer_const_constructors
-        if (!msg.failed)
+        if (!msg.failed && !msg.interrupted)
           // ignore: prefer_const_constructors
           _DoneRow()
         else
@@ -797,7 +910,7 @@ class _AssistantBlockState extends State<_AssistantBlock> {
           GestureDetector(
             behavior: HitTestBehavior.opaque,
             onLongPress:
-                canMenu ? () => _showMenu(context, text) : null,
+                (canMenu && !_selecting) ? () => _showMenu(context, text) : null,
             child: Container(
             width: double.infinity,
             margin: const EdgeInsets.only(bottom: 9),
@@ -806,9 +919,20 @@ class _AssistantBlockState extends State<_AssistantBlock> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // 同用户气泡：**不能**套 SelectionArea —— 它会把长按抢走，
-                // 弹系统菜单而不是我们的。复制由菜单负责。
-                Text(
+                // 同用户气泡：平时**不能**套 SelectionArea —— 它会把长按抢走，
+                // 弹系统菜单而不是我们的。只有「选择文字」模式下才换成可选区
+                // （见 [_UserBubbleState] 里同一段说明）。
+                if (_selecting)
+                  _SelectableBody(
+                    text: text,
+                    style: TextStyle(
+                      color: msg.failed ? DshColors.textDim : DshColors.text,
+                      fontSize: msg.failed ? 12.5 : 13.5,
+                      height: 1.55,
+                    ),
+                  )
+                else
+                  Text(
                     text,
                     maxLines:
                         (!_expanded && needCollapse) ? _collapsedLines : null,
@@ -820,6 +944,30 @@ class _AssistantBlockState extends State<_AssistantBlock> {
                       color: msg.failed ? DshColors.textDim : DshColors.text,
                       fontSize: msg.failed ? 12.5 : 13.5,
                       height: 1.55,
+                    ),
+                  ),
+                if (_selecting)
+                  _SelectHint(onDone: () => setState(() => _selecting = false)),
+                // 中断标注（0.87）：内容是真的，只是没写完 —— 所以标注放在
+                // 正文**下方**、用安静的一行，不用错误色（它不是错误，是事实）。
+                if (msg.interrupted)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Row(
+                      children: <Widget>[
+                        Icon(Icons.sync_problem,
+                            size: 13, color: DshColors.textFaint),
+                        const SizedBox(width: 5),
+                        Expanded(
+                          child: Text(
+                            context.tr('这条回复中断了，上面是已经收到的部分'),
+                            style: TextStyle(
+                                color: DshColors.textFaint,
+                                fontSize: 11,
+                                height: 1.4),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 if (msg.failed && (msg.detail?.isNotEmpty ?? false))
@@ -1010,6 +1158,33 @@ class _ArtifactRow extends StatelessWidget {
 ///
 /// 改造前是 Card + 状态文字；这里改成设计稿的形态：
 /// 状态图标 + 标题 + 状态文字（`已完成` / `进行中`…），命令与输出默认折叠。
+/// 从工具输出里认出「这条命令是以什么退出码结束的」。
+///
+/// 为什么要它（2026-12-08，0.87）：工具卡以前只把状态写成「失败」——
+/// 而「失败」是一种**结论**，不是**证据**。退出码 1（命令自己报错）、
+/// 127（命令不存在）、137（被 SIGKILL 杀掉）三者的排查方向完全不同，
+/// 用户看到的却都是同一句话。
+///
+/// 只认**明确的**退出码写法，认不出就返回 null —— 界面那边照旧只显示「失败」。
+/// 宁可少说，也不要从一段 stderr 里猜一个数字出来。
+int? extractExitCode(String? output) {
+  if (output == null || output.isEmpty) return null;
+  // 只扫最后 800 个字符：退出码是**收尾**信息，前面的正文里出现的数字
+  // （行号、耗时、端口）不是它。扫全文反而会把 "listening on 8080" 认成 8080。
+  final tail = output.length > 800 ? output.substring(output.length - 800) : output;
+  // 认三种真实写法：`exit code 2` / `exit_code: 2` / `退出码 2`，
+  // 数字后面必须是词边界（避免把 `exit code 25ms` 里的 25 认成码）。
+  final m = RegExp(
+    r'(?:exit\s*code|exit_code|退出码)\s*[:=]?\s*(\d{1,3})(?![\d\w])',
+    caseSensitive: false,
+  ).allMatches(tail);
+  if (m.isEmpty) return null;
+  final v = int.tryParse(m.last.group(1)!);
+  // 退出码在 POSIX 上只有 0–255；超出这个范围说明认错了（比如把 1024 认成码）。
+  if (v == null || v < 0 || v > 255) return null;
+  return v;
+}
+
 /// 把一条工具调用消息编译成**卡片规格**（`CardSpec`）。
 ///
 /// 为什么需要它（2026-10-20 接收 CHG-04 时补的）：交付包里的 `card_schema_test.dart`
@@ -1022,12 +1197,20 @@ class _ArtifactRow extends StatelessWidget {
 CardSpec toolCardSpec(ChatMsg msg, BuildContext context) {
   final done = msg.toolStatus == 'completed';
   final failed = msg.toolStatus == 'failed';
-  final tone = done
-      ? CardStatusTone.ok
-      : (failed ? CardStatusTone.err : CardStatusTone.busy);
-  final icon = done
-      ? Icons.check_circle_outline
-      : (failed ? Icons.error_outline : Icons.autorenew);
+  // ⚠️ 真机实测（0.87 出包，2026-12-08）：引擎把「命令非零退出」也报成 completed ——
+  // 在手机上跑 `exit 7`，卡片状态是「已完成」，只有输出尾部留着 `[exit code: 7]`。
+  // 若只在 failed 时取退出码，这个功能在真机上永远不会出现（桌面上才见得到）。
+  // 所以 done + 非 0 退出码同样按失败展示；退出码 0 仍算完成。
+  final rawExit = extractExitCode(msg.toolOutput);
+  final exitCode =
+      (failed || (done && rawExit != null && rawExit != 0)) ? rawExit : null;
+  final showFail = failed || exitCode != null;
+  final tone = showFail
+      ? CardStatusTone.err
+      : (done ? CardStatusTone.ok : CardStatusTone.busy);
+  final icon = showFail
+      ? Icons.error_outline
+      : (done ? Icons.check_circle_outline : Icons.autorenew);
   final statusLabel = switch (msg.toolStatus) {
     'completed' => context.tr('已完成'),
     'failed' => context.tr('失败'),
@@ -1036,6 +1219,10 @@ CardSpec toolCardSpec(ChatMsg msg, BuildContext context) {
   };
   final command = msg.toolCommand?.trim();
   final output = msg.toolOutput?.trim();
+  // 失败时把退出码并进状态标签（认得出才写）：见 [extractExitCode] 的说明。
+  final statusText = (exitCode != null)
+      ? context.tr('失败 · 退出码 {0}', <Object?>['$exitCode'])
+      : (showFail ? context.tr('失败') : statusLabel);
   // 输出超长时截断 —— 与旧实现同一口径（同一句话，不另写文案）：
   // 长输出塞进卡片会把整条消息撑爆，用户真正要看的那几行反而找不到。
   final outputText = (output != null && output.length > 1500)
@@ -1045,7 +1232,7 @@ CardSpec toolCardSpec(ChatMsg msg, BuildContext context) {
   return CardSpec(
     type: 'tool',
     title: msg.toolTitle ?? context.tr('工具'),
-    status: statusLabel.isEmpty ? null : statusLabel,
+    status: statusText.isEmpty ? null : statusText,
     statusTone: tone,
     icon: icon,
     // ⚠️ `expandable` 必须显式置真：协议里「能不能展开」的判据是
@@ -1273,6 +1460,41 @@ class _ElapsedTextState extends State<_ElapsedText> {
     return Text(
       context.tr(text),
       style: TextStyle(fontSize: 12, color: DshColors.textDim),
+    );
+  }
+}
+
+/// 会话流里的一行**系统痕迹**（0.87）。
+///
+/// 目前只有一个来源：权限审批的结论（拒绝 / 允许一次）。
+/// 刻意做得很轻 —— 一行 11px 灰字，不带卡片、不带图标块：
+/// 它是"记录"，不是"回答"，抢走注意力就是喧宾夺主。
+class _NoteRow extends StatelessWidget {
+  const _NoteRow({required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8, left: 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Icon(Icons.horizontal_rule, size: 13, color: DshColors.textFaint),
+          const SizedBox(width: 5),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(
+                color: DshColors.textFaint,
+                fontSize: 11,
+                height: 1.4,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

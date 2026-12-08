@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert' show jsonEncode;
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
@@ -567,6 +568,32 @@ body { overscroll-behavior-y: contain; }
     return 'rgba(${(v >> 16) & 0xFF}, ${(v >> 8) & 0xFF}, ${v & 0xFF}, $a)';
   }
 
+  /// 把 `navigator.onLine` 钉成 true 并补一发 `online` 事件。
+  ///
+  /// 为什么需要（2026-11-26 鸿蒙真机定位）：ArkWeb 在手机上对本机回环页面
+  /// 报 `navigator.onLine === false`，而 DSH 的 connection 控制器（dsh-client-connection）
+  /// 启动时若读到离线就**停在校验分支**，干等一个永远不会来的 `online` 事件 ——
+  /// 症状是 Bot 页左下角常驻「连接异常，刷新重试」，手点一下（immediateRetry）立刻就好。
+  /// 实测：onLine=false，手动重连后 `ws://127.0.0.1:<port>/api/remote.mux` 101 正常，
+  /// 名册/聊天/模型选择器随即全部到位。同源问题在 Android/桌面都不会出现。
+  static const String _onlineJs = r'''
+(function () {
+  try {
+    Object.defineProperty(Navigator.prototype, 'onLine', {
+      configurable: true,
+      get: function () { return true; },
+    });
+  } catch (e) {}
+  function fire() {
+    try { window.dispatchEvent(new Event('online')); } catch (e) {}
+  }
+  fire();
+  setTimeout(fire, 500);
+  setTimeout(fire, 1800);
+  setTimeout(fire, 4000);
+})();
+''';
+
   /// 把令牌**内联**打到 html 与 body 上（`important`）。
   ///
   /// 为什么样式表还不够：ds-bot 把主题变量写在 `documentElement.style` 上，
@@ -1087,6 +1114,38 @@ body { overscroll-behavior-y: contain; }
           onPageFinished: (_) async {
             final dark = !DshColors.isLight;
             _appliedDark = dark;
+            // ── 临时诊断（2026-11-21）：把 WebView 里真实的 DOM 结构写进日志 ──
+            // 目的：定位「ds-bot 的 surface UI 为什么没挂载」(Android 上它是聊天界面，
+            // 鸿蒙上却是 DSH 首页)。跑通后这段可以删。
+            unawaited(() async {
+              try {
+                final probe = await controller.runJavaScriptReturningResult(r"""
+(function(){
+  try {
+    var body = (document.body && document.body.innerText) || '';
+    var t = body.replace(/\\s+/g, ' ').slice(0, 260);
+    var cls = [];
+    document.querySelectorAll('[class]').forEach(function(e){
+      var c = typeof e.className === 'string' ? e.className : '';
+      if (/bt-|bot|Bot|surface|slot/i.test(c)) cls.push(c.slice(0, 40));
+    });
+    return JSON.stringify({
+      text: t,
+      hasChief: body.indexOf('Chief') >= 0,
+      hasDsBot: body.indexOf('DS Bot') >= 0,
+      hasTanSuo: body.indexOf('探索未至之境') >= 0,
+      classHits: cls.slice(0, 14),
+      scripts: Array.from(document.scripts).map(function(s){return (s.src||'').split('/').pop();}).slice(-6),
+      errors: (window.__dshJsErrors || []).slice(0, 5)
+    });
+  } catch (e) { return 'PROBE_FAIL:' + e.message; }
+})()
+""");
+                DiagnosticsLog.add('dsh-bot:dom', '探测结果：$probe');
+              } catch (e) {
+                DiagnosticsLog.add('dsh-bot:dom', '探测失败：$e');
+              }
+            }());
             // 每一步独立 try：2026-10-23 的教训是四步串一个 try —— 补丁那步一抛异常，
             // 布局 CSS / 主题变量 / 扫底整层都不注入，症状是"配色变了、排版没变"。
             try {
@@ -1113,6 +1172,12 @@ body { overscroll-behavior-y: contain; }
               await controller.runJavaScript(_settingsFlagJs);
             } catch (e) {
               DiagnosticsLog.add('dsh-bot', '设置层标记注入失败：$e');
+            }
+            // 鸿蒙 ArkWeb 把回环页面判成离线 → 不补这一发，Bot 页会常驻「连接异常」。
+            try {
+              await controller.runJavaScript(_onlineJs);
+            } catch (e) {
+              DiagnosticsLog.add('dsh-bot', 'onLine 修正注入失败（连接可能停在“连接异常”）：$e');
             }
             // 上传 hook 兜底：早注入若被页面清掉，这里补一次（对**下一次**加载才生效，
             // 所以只记日志，不假装能救当前这次）。
@@ -1186,6 +1251,26 @@ body { overscroll-behavior-y: contain; }
       //     超过 Node 默认的 16 KB 请求头上限 → 服务直接回 **431**，
       //     WebView 就显示 `net::ERR_HTTP_RESPONSE_CODE_FAILURE`（看着像认证坏了，其实是头太大）。
       //     这个 WebView 只服务 Bot 页，清空是安全的；带 token 打开会当场再发一个新 cookie。
+      // 开启 WebView 内容调试（Chrome DevTools 连上来看 DOM / console）。
+      //
+      // ⚠️ **不能**在共享代码里 import `webview_flutter_ohos`（0.86 修掉的构建事故）：
+      // 那个包的 Dart 直接用了 `OhosView` / `PlatformViewsService.initExpensiveOhosView`，
+      // 只有鸿蒙那套 Flutter 分支才有 —— 标准 Flutter 一编到这里就
+      // `Type 'OhosViewController' not found` + 6 条 `Member not found`，
+      // 整个 kernel_snapshot 挂掉，**安卓包直接发不出去**。
+      //
+      // 所以这里只开**安卓侧**的调试（`webview_flutter_android` 是同名静态方法，
+      // Android 构建本来就要这个包）。鸿蒙侧要调试时，临时把下面几行换成
+      // `OhosWebViewController.enableDebugging(true)` 并加上那行 import，
+      // **本地验完就删** —— 别提交，否则安卓又编不过。
+      try {
+        if (Platform.isAndroid) {
+          await AndroidWebViewController.enableDebugging(true);
+          DiagnosticsLog.add('dsh-bot', 'WebView 调试已开启（DevTools 可连）');
+        }
+      } catch (e) {
+        DiagnosticsLog.add('dsh-bot', '开启 WebView 调试失败：$e');
+      }
       await _clearWebCookies('首次加载');
       await controller.loadRequest(Uri.parse(server.url));
       _loadedUrl = server.url;

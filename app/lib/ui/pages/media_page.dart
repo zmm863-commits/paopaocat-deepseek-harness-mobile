@@ -1421,11 +1421,15 @@ class _MediaPageState extends State<MediaPage> {
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
+      // ⚠️ 2026-11-26 真机：内容比默认半屏高 → RenderFlex overflow 23/24px，
+      //    底部「开始」类按钮被裁到屏幕外（表现成"点了没反应"）。让它可滚动。
+      isScrollControlled: true,
       builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               Text(context.tr('画图表'),
@@ -1467,6 +1471,7 @@ class _MediaPageState extends State<MediaPage> {
               ),
             ],
           ),
+          ),
         ),
       ),
     );
@@ -1488,11 +1493,15 @@ class _MediaPageState extends State<MediaPage> {
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
+      // ⚠️ 2026-11-26 真机：内容比默认半屏高 → RenderFlex overflow 23/24px，
+      //    底部「开始」类按钮被裁到屏幕外（表现成"点了没反应"）。让它可滚动。
+      isScrollControlled: true,
       builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               Text(context.tr('做 PPT / 幻灯片'),
@@ -1532,6 +1541,7 @@ class _MediaPageState extends State<MediaPage> {
                 style: TextStyle(color: DshColors.textFaint, fontSize: 11, height: 1.5),
               ),
             ],
+          ),
           ),
         ),
       ),
@@ -3454,10 +3464,24 @@ class _MediaPageState extends State<MediaPage> {
                                   fit: BoxFit.cover, width: double.infinity)
                               : Container(
                                   width: double.infinity,
-                                  color: Colors.black26,
-                                  child: const Center(
-                                      child: Icon(Icons.movie,
-                                          size: 34, color: Colors.white70)),
+                                  color: Colors.black45,
+                                  child: Center(
+                                    // 2026-12-08 真机反馈：视频卡片原来只在浅灰底上
+                                    // 放一个 70% 白的胶片图标，看着像"空占位"，
+                                    // 用户以为资料库里没有视频。改成明确的播放键。
+                                    child: Container(
+                                      width: 46,
+                                      height: 46,
+                                      decoration: BoxDecoration(
+                                        color: Colors.black54,
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                            color: Colors.white70, width: 1),
+                                      ),
+                                      child: const Icon(Icons.play_arrow,
+                                          size: 26, color: Colors.white),
+                                    ),
+                                  ),
                                 ),
                           // 来源角标：统一总库之后，"这张是哪来的"是用户第一个疑问。
                           Positioned(

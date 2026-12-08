@@ -10,6 +10,7 @@ import '../../local/android_toolbox.dart';
 import '../../local/dsh_runtime.dart';
 import '../../local/local_mcp.dart';
 import '../../local/local_model_server.dart';
+import '../../local/model_overlay_guard.dart';
 import '../../local/rotate_log.dart';
 import '../../local/session_failure_store.dart';
 import '../../local/session_transcript.dart';
@@ -144,7 +145,7 @@ class ChatPage extends StatefulWidget {
   State<ChatPage> createState() => _ChatPageState();
 }
 
-class _ChatPageState extends State<ChatPage> {
+class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   final _input = TextEditingController();
 
   /// 打开左侧会话抽屉用的 Scaffold 句柄。
@@ -199,6 +200,12 @@ class _ChatPageState extends State<ChatPage> {
   bool _starting = true;
   bool _running = false;
   String? _startError;
+
+  /// 本页是否已经「回滚过一次配置」（0.86）。
+  ///
+  /// 为什么必须只救一次：回滚 → 重起 → 又失败 → 再回滚，会变成无限重起循环
+  /// （每次起 ACP 都要一两秒、还占内存）。只救一次，第二次就把真实错误交给用户。
+  bool _healedConfig = false;
 
   /// 这一轮是什么时候开始的（审计 P1-1）。
   ///
@@ -328,6 +335,21 @@ class _ChatPageState extends State<ChatPage> {
   /// 再大就会有"字是一块一块蹦出来"的观感。
   static const Duration _flushEvery = Duration(milliseconds: 16);
 
+  /// App 当前在不在前台（0.87）。
+  ///
+  /// 用来决定「这一轮跑完了要不要发提醒」：用户正盯着屏幕时再响一声是打扰，
+  /// 切到别的 App 里等结果时才是提醒真正有用的场合。
+  /// 初值按"在跑"算 —— 页面刚建出来时本来就在前台，不该立刻弹一条。
+  bool _appVisible = true;
+
+  /// 重试前**眼睁睁删掉**的那半截回答，先存在这里。
+  ///
+  /// 为什么（2026-12-08，0.87）：失败自动重试之前要清掉"半截助手输出"，
+  /// 否则重试成功会出现"半截 + 完整"两份叠在一起。但两次都失败时，
+  /// 那半截就**凭空消失**了 —— 用户明明看着字一行行出来，最后只剩一句"失败"。
+  /// 现在：清之前先抄一份，最终失败时把这份内容**带着中断标注**放回会话里。
+  String _interruptedText = '';
+
   /// 工具**首次**通知里的完整 `rawInput`，按 toolCallId 缓存。
   ///
   /// 为什么必须缓存：ACP 的 `tool_call`（首次通知）带 `rawInput`，而
@@ -409,7 +431,26 @@ class _ChatPageState extends State<ChatPage> {
     // 右侧按钮要在「麦克风 / 发送」之间切，所以得跟着文本变化重建。
     _input.addListener(_onInputChanged);
     widget.models.addListener(_onModelStoreChanged);
+    // 前后台判定（0.87）：切出去期间跑完的那一轮，回来要能收到提醒。
+    WidgetsBinding.instance.addObserver(this);
     _start();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    // 只认「真的看不见了 / 又看得见了」两态。inactive（下拉通知栏、来电浮层）
+    // 不算离开 —— 那时界面还在，发提醒纯属打扰。
+    switch (state) {
+      case AppLifecycleState.resumed:
+        _appVisible = true;
+      case AppLifecycleState.paused:
+      case AppLifecycleState.detached:
+        _appVisible = false;
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.hidden:
+        break;
+    }
   }
 
   /// 输入框内容变化 → 只关心"有没有内容"这一个布尔量，避免每次按键都整页重建。
@@ -421,6 +462,7 @@ class _ChatPageState extends State<ChatPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _input.removeListener(_onInputChanged);
     widget.models.removeListener(_onModelStoreChanged);
     // 页面要拆了：把缓冲里剩下的字**直接写进数据**（不 setState）。
@@ -805,6 +847,66 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
+  /// 会话真的建起来了 → 把当前这份配置记成「上一次可用」（0.86）。
+  ///
+  /// 为什么只在这里记：唯一可信的判据是**真的开出了会话**。写成功不算、
+  /// 界面上"测试通过"也不算 —— 那两件事都可能在引擎加载失败的情况下成立。
+  void _markConfigGood() {
+    try {
+      final rt = widget.runtime;
+      final ok = ModelOverlayGuard.snapshotGood(
+        OverlayPair(filesDir: rt.filesDir, overlayPath: rt.overlayPath),
+      );
+      debugPrint('[chat] 配置快照 last-good：$ok');
+    } catch (e) {
+      // 快照失败不该影响任何事 —— 它只是下一层保险。
+      debugPrint('[chat] 记 last-good 失败（忽略）：$e');
+    }
+  }
+
+  /// 配置把引擎搞死了 → 回滚到上一次可用，并把进程换掉（0.86）。
+  ///
+  /// 为什么必须**换进程**：overlay 是那次进程**启动时**读进去的。只把文件改回去，
+  /// 正在跑的这个 node 里还是那份坏配置 —— 不换进程等于什么都没修。
+  ///
+  /// 返回 true = 已经回滚并重起好，调用方可以继续；false = 不是配置问题 / 没快照 /
+  /// 本页已经救过一次（[!!_healedConfig]，防"回滚→重起→再失败"的死循环）。
+  Future<bool> _healConfig(Object error) async {
+    if (_healedConfig) return false;
+    if (!ModelOverlayGuard.isConfigFatal(error)) {
+      // 不是配置级错误（网络 / 上游 5xx / MCP…）→ 绝不回滚，那只会白丢用户的改动。
+      return false;
+    }
+    final rt = widget.runtime;
+    final pair =
+        OverlayPair(filesDir: rt.filesDir, overlayPath: rt.overlayPath);
+    if (!ModelOverlayGuard.hasGood(pair)) {
+      DiagnosticsLog.add('dsh-config',
+          '配置级失败，但没有可回滚的快照（还没有任何一次会话成功过）：$error');
+      return false;
+    }
+    _healedConfig = true;
+    final ok = ModelOverlayGuard.rollback(pair);
+    DiagnosticsLog.add(
+        'dsh-config',
+        '配置级失败 → ${ok ? '已回滚' : '回滚失败'}'
+            '（${ModelOverlayGuard.describe(pair)}）：$error');
+    debugPrint('[chat] 配置级失败 → 回滚 last-good：ok=$ok');
+    if (!ok) return false;
+    // 让壳层按回滚后的 models.json 重读清单、重写 overlay；
+    // 不做这一步，下一次任何设置动作都会照坏的 models.json 再写回一份坏 overlay。
+    try {
+      await widget.onModelChanged?.call();
+    } catch (e) {
+      debugPrint('[chat] 回滚后让壳层重读失败（不阻塞重起）：$e');
+    }
+    try {
+      await _acp?.close();
+    } catch (_) {}
+    _acp = null;
+    return true;
+  }
+
   Future<void> _start() async {
     try {
       final rt = widget.runtime;
@@ -948,11 +1050,30 @@ class _ChatPageState extends State<ChatPage> {
         // 带的 configOptions 报出来的）—— 不是界面上那个选中项。
         _liveRoute = acp.liveModelRoute;
       });
+      // 会话真的起来了 → 这份配置就是"上一次可用"（0.86）。
+      _markConfigGood();
       debugPrint('[chat] ACP ready: session=${sessionId ?? '（延后创建）'} '
           'model=${widget.models.selectedName} 运行时报=$_liveRoute cwd=$ws');
     } catch (e) {
       debugPrint('[chat] ACP start failed: $e');
       if (!mounted) return;
+      // 0.86：配置级失败（引擎条目没激活 / 厂家没注册上）→ 回滚到上一次可用再重起。
+      // 这就是"一条坏配置让所有模型一起不可用、用户只能卸载重装"的出口。
+      final healed = await _healConfig(e);
+      if (!mounted) return;
+      if (healed) {
+        setState(() {
+          _starting = true;
+          _startError = null;
+          _messages.add(ChatMsg(
+            text: context.tr(
+                '这次的模型配置没被引擎接受（一条坏配置会让所有模型一起不可用）。已经回滚到上一次能用的那份，正在重新启动会话…'),
+            role: ChatRole.assistant,
+          ));
+        });
+        unawaited(_start());
+        return;
+      }
       setState(() {
         _starting = false;
         _startError = '$e';
@@ -1015,6 +1136,8 @@ class _ChatPageState extends State<ChatPage> {
     // 期间页面重建过（进程换了）→ 这个 id 不能算数，让调用方如实报错重来，
     // 否则会把消息发到一个已经没有页面在用的会话上。
     if (_acp != acp) throw StateError('会话进程刚被重建，请再发一次');
+    // 这里也算"真的开出了会话"（新建会话成功）→ 记一份可用快照。
+    _markConfigGood();
     _resumeId = id;
     _live?.sessionId = id;
     if (mounted) {
@@ -1189,6 +1312,20 @@ class _ChatPageState extends State<ChatPage> {
       });
     });
     _autoScroll();
+  }
+
+  /// 把 [from] 之后**正式回答**的文本拼起来（思考块不算 —— 那不是回答）。
+  ///
+  /// 只给"重试前保住半截"用，所以刻意不处理 markdown 结构：它要原样放回去，
+  /// 任何加工都会让用户认出"这不是我刚才看到的那段字"。
+  String _collectAssistantTextSince(int from) {
+    final buf = StringBuffer();
+    for (var i = from; i < _messages.length; i++) {
+      final m = _messages[i];
+      if (m.role != ChatRole.assistant || m.failed) continue;
+      buf.write(m.text);
+    }
+    return buf.toString();
   }
 
   /// 把当前开着的思考块收尾（记下结束时刻）。
@@ -1690,6 +1827,7 @@ class _ChatPageState extends State<ChatPage> {
             onPressed: () {
               req.reject();
               Navigator.of(ctx).pop();
+              _notePermission(context.tr('已拒绝'), detail?.title ?? kindLabel);
             },
             child: Text(context.tr('拒绝')),
           ),
@@ -1697,12 +1835,30 @@ class _ChatPageState extends State<ChatPage> {
             onPressed: () {
               req.allowOnce();
               Navigator.of(ctx).pop();
+              _notePermission(context.tr('已允许一次'), detail?.title ?? kindLabel);
             },
             child: Text(context.tr('允许一次')),
           ),
         ],
       ),
     );
+  }
+
+  /// 审批结论在会话流里留一行（0.87）。
+  ///
+  /// 为什么要有：这个决定**发完就没了** —— 弹层一关，会话里既没有痕迹、
+  /// 也没有"某一步为什么没执行"的线索。事后回看只看到 Agent 忽然换了做法。
+  /// 用 [ChatRole.note]（一行安静的小字），不占用回答的位置。
+  ///
+  /// [detail] 是这一步要做什么（拿不到就退回类别名，再拿不到就不写括号），
+  /// **不编造**：取不到就只说结论。
+  void _notePermission(String conclusion, String? what) {
+    if (!mounted) return;
+    final label = (what ?? '').trim();
+    final text = label.isEmpty
+        ? context.tr('{0}这一步操作', [conclusion])
+        : context.tr('{0}：{1}', [conclusion, label]);
+    setState(() => _messages.add(ChatMsg(text: text, role: ChatRole.note)));
   }
 
   /// 把 ACP 的 `kind` 翻成中文 —— 让用户一眼知道这是哪一类操作。
@@ -1819,6 +1975,21 @@ class _ChatPageState extends State<ChatPage> {
         sessionId = await _ensureSession();
       } catch (e) {
         debugPrint('[chat] 建会话失败，这条没发出去：$e');
+        // 0.86：配置级失败先救一次（回滚 + 换进程）。
+        final healed = await _healConfig(e);
+        if (healed) {
+          // ⚠️ **不自动重发**：万一上游其实收到了，自动重发就会变成两条一样的消息。
+          // 输入框里的字还留着（`_input.clear()` 在成功之后才执行），用户再点一次即可。
+          unawaited(_start());
+          if (mounted) {
+            setState(() => _messages.add(ChatMsg(
+                  text: context.tr(
+                      '这次的模型配置没被引擎接受。已经回滚到上一次能用的配置并重新启动会话 —— 你刚才那句话还在输入框里，再发一次就行。'),
+                  role: ChatRole.assistant,
+                )));
+          }
+          return;
+        }
         if (mounted) {
           setState(() => _messages.add(ChatMsg(
                 text: context.tr('这条没能发出去：会话没能建起来，可以再试一次。'),
@@ -1913,6 +2084,9 @@ class _ChatPageState extends State<ChatPage> {
             (t != null && !t.retryable);
         if (attempt == 2 || noRetry || !mounted) break;
         // 清掉这次可能已经吐了一半的助手消息，避免"半截 + 完整"两份叠一起。
+        // 但**先抄一份**：两次都失败时，这半截是用户唯一看到过的内容（见字段注释）。
+        final partial = _collectAssistantTextSince(cleanTo);
+        if (partial.trim().isNotEmpty) _interruptedText = partial;
         setState(() {
           if (_messages.length > cleanTo) {
             _messages.removeRange(cleanTo, _messages.length);
@@ -1924,13 +2098,25 @@ class _ChatPageState extends State<ChatPage> {
     }
     if (lastError != null && mounted) {
       final f = _failureText(lastError);
-      setState(() => _messages.add(
-            ChatMsg(
-                text: f.friendly,
-                role: ChatRole.assistant,
-                failed: true,
-                detail: f.detail),
+      final interrupted = _interruptedText;
+      _interruptedText = '';
+      setState(() {
+        // 中断前已经显示出来的那部分，**带着标注放回去**（0.87）。
+        // 顺序讲究：先放内容、再放失败说明 —— 用户读到的是"我看到的这段"
+        // 然后才被告知"它没写完、以及为什么"，而不是先被告知失败再找内容。
+        if (interrupted.trim().isNotEmpty) {
+          _messages.add(ChatMsg(
+            text: interrupted,
+            role: ChatRole.assistant,
+            interrupted: true,
           ));
+        }
+        _messages.add(ChatMsg(
+            text: f.friendly,
+            role: ChatRole.assistant,
+            failed: true,
+            detail: f.detail));
+      });
       // 缺陷 C：同时记进 App 侧的失败账本。
       //
       // 为什么不能只靠界面这条气泡：它是**内存**里的，退出再进来就没了；
@@ -1958,6 +2144,12 @@ class _ChatPageState extends State<ChatPage> {
     // 无论本页还在不在，都要让壳层知道这轮结束了（否则首页会一直显示"进行中"）。
     _live?.running = false;
     _live?.turnStartedAt = null;
+    // 用户切到别的 App 里等结果 → 跑完提醒一次（0.87）。
+    // 只在**真的跑成功了**才提醒：失败已经在会话里说过了，
+    // 再多一条通知只会让"这条会话老出错"的印象更重。
+    if (lastError == null && !_appVisible) {
+      unawaited(_notifyTurnDone(sessionId));
+    }
     // 一轮结束 → 落一笔用量账。用**运行时报出来的** route（它才是真的在用哪个），
     // 拿不到才退回界面上的选中项。
     unawaited(_usage.add(
@@ -1966,6 +2158,31 @@ class _ChatPageState extends State<ChatPage> {
       charsOut: _turnCharsOut,
     ));
     _turnCharsOut = 0;
+  }
+
+  /// 「这一轮好了」的提醒（0.87）。
+  ///
+  /// 正文取这轮**最后一条正式回答**的开头 —— 不编造摘要（那需要再调一次模型），
+  /// 取不到内容就只说结果。`tag` 用会话 id，同一会话的多轮提醒不会互相顶掉。
+  Future<void> _notifyTurnDone(String sessionId) async {
+    var preview = '';
+    for (var i = _messages.length - 1; i >= 0; i--) {
+      final m = _messages[i];
+      if (m.role != ChatRole.assistant || m.failed) continue;
+      preview = m.text.trim();
+      break;
+    }
+    // 换行压成空格：通知栏只显示一行，带换行会看到半个句子。
+    preview = preview.replaceAll(RegExp(r'\s+'), ' ');
+    if (preview.length > 60) preview = '${preview.substring(0, 60)}…';
+    final body = preview.isEmpty
+        ? context.tr('回答已经好了，点开查看')
+        : preview;
+    await DshHost.notifySessionDone(
+      title: context.tr('会话已完成'),
+      body: body,
+      tag: sessionId,
+    );
   }
 
   /// 失败文案：拆成 **(人话, 技术细节)** 两段。
@@ -2537,7 +2754,11 @@ class _ChatPageState extends State<ChatPage> {
       // 用户起不来的时候会卡在一页死文字上，既不能重试也不能退出去 ——
       // 而隔壁"恢复失败"那一页早就有说明和两颗按钮了。同一个界面两种口径。
       // 现在对齐：**说明"为什么会这样 / 下一步做什么" + 重试 + 返回**。
-      return Padding(
+      // ⚠️ 0.86：整块必须**可滚动**。原来这里是 `Padding > Column` + 一个 `Expanded`
+      // 装报文 —— 键盘弹起来时可用高度只剩一点，固定的标题/说明/按钮加起来就
+      // 超了 → 鸿蒙真机直接画黄黑条「BOTTOM OVERFLOWED BY 28 PIXELS」。
+      // 现在外层 SingleChildScrollView，报文自己再限制高度 + 内部可滚。
+      return SingleChildScrollView(
         padding: const EdgeInsets.all(18),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -2556,7 +2777,8 @@ class _ChatPageState extends State<ChatPage> {
                   color: DshColors.textDim, fontSize: 12, height: 1.5),
             ),
             const SizedBox(height: 10),
-            Expanded(
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 260),
               child: SingleChildScrollView(
                 child: SelectableText(
                   _startError!,

@@ -183,6 +183,31 @@ class _SendLogButtonState extends State<SendLogButton> {
 
   String? _nativeLibDir;
 
+  /// 报告头里的 `node：…` 一行（0.86 加）。
+  ///
+  /// 为什么**现跑一次**而不是从启动日志里翻：用户点「生成报告」是明确动作，而
+  /// 运行环境可能刚被静默换新（见 `main.dart` 的 `_refreshRuntimeQuietly`）——
+  /// 只有现测的才是"当前这台机器现在跑的"那个版本。
+  ///
+  /// 4 秒超时、取不到就如实写原因：生成报告这件事本身不能被探活卡死。
+  Future<String> _nodeVersionLine(Map<String, dynamic> paths) async {
+    if (paths.isEmpty) {
+      return tr('node：取不到版本（读不到私有目录）');
+    }
+    try {
+      final rt = DshRuntime(paths);
+      final r = await rt.nodeVersion().timeout(const Duration(seconds: 4));
+      final v = r.stdout.trim();
+      if (v.isEmpty) {
+        return tr('node：取不到版本（exit={0}，stderr={1}）',
+            ['${r.exitCode}', r.stderr.trim()]);
+      }
+      return tr('node：{0}（{1}）', [v, rt.nodeBinary]);
+    } catch (e) {
+      return tr('node：取不到版本（{0}）', ['$e']);
+    }
+  }
+
   /// 组装报告（头部 + 环形缓冲快照），返回报告文件的绝对路径。
   Future<String?> _generateReport() async {
     Map<String, dynamic> paths = <String, dynamic>{};
@@ -205,6 +230,13 @@ class _SendLogButtonState extends State<SendLogButton> {
         ? ConfiguredConfig.empty
         : ConfiguredModels.readConfig(filesDir);
     final keyFlags = await _keyFlags(cfg);
+
+    // WebView 的展示文本：取不到就如实说"取不到"，且这句话要能被翻译
+    // （所以必须**单独**过一次 tr —— 塞进上面的参数列表里，扫描器看不见它）。
+    final webViewText =
+        ((info['webViewVersion'] as String?)?.trim().isNotEmpty ?? false)
+            ? '${info['webViewVersion']}'
+            : tr('（取不到：这台机器没有可用的 WebView 提供者）');
 
     final header = <String>[
       tr('App 名：泡泡猫的DSH（本地 DSH 运行时）'),
@@ -246,6 +278,17 @@ class _SendLogButtonState extends State<SendLogButton> {
         info['device'] ?? '?'
       ]),
       'Android：${info['androidRelease'] ?? '?'}（SDK ${info['sdkInt'] ?? '?'}）',
+      // ── 0.86：把两次事故里"只能从 stderr 反推"的两样东西写进报告头 ──
+      //
+      //   * WebView：Bot 页 / 设计台都是**在 WebView 里跑网页**，国产 ROM 的
+      //     WebView 常年冻结在老版本。0.85 那次「打不开选择工作区目录」报的是
+      //     `AbortSignal.any is not a function` —— 有版本号才知道是机器太老。
+      //   * node：运行环境是随包或在线下载的 node，版本不同行为就不同。
+      //
+      // 两样都**取不到就如实写取不到**，不编一个 "unknown" 糊过去（那会让人以为
+      // 我们读到了、只是懒得显示）。
+      tr('WebView：{0}', [webViewText]),
+      await _nodeVersionLine(paths),
       'ABI：${_listText(info['abis'])}',
       tr('屏幕：{0}x{1} px，密度 {2}（{3} dpi）', [
         info['screenWidthPx'] ?? '?',

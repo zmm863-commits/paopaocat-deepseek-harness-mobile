@@ -162,11 +162,32 @@ class PhoneAgentBridge {
     }
   }
 
-  /// 当前界面控件树（JSON 字符串）。
-  Future<String?> nodes() async {
+  /// 当前界面的**结构化元素快照**（0.87 重做）。
+  ///
+  /// 以前这里读的是 `r['nodes']` 这个**字符串**，而 Android 侧压根没有 `/nodes`
+  /// 这条路由（永远 404）—— 于是它一直返回 null，等于一个没用过的接口。
+  /// 现在两端对齐：原生返回 `{ok, source, count, nodes:[...]}`。
+  ///
+  /// [source] 是**如实口径**：
+  ///  - `a11y` = 系统无障碍窗口节点（有 clickable、类名，最准）；
+  ///  - `ocr`  = 系统那套 dump 用不了时退回的文字识别行（只有文字与框）。
+  /// 界面必须把这两者区分开说，不能把 OCR 说成无障碍节点。
+  Future<PhoneAgentSnapshot?> nodes() async {
     final Map<String, dynamic>? r = await _get('/nodes');
     if (r == null || r['ok'] != true) return null;
-    return r['nodes'] as String?;
+    final raw = r['nodes'];
+    final list = <PhoneAgentNode>[];
+    if (raw is List) {
+      for (final e in raw) {
+        if (e is! Map) continue;
+        final n = PhoneAgentNode.fromJson(Map<String, dynamic>.from(e));
+        if (n != null) list.add(n);
+      }
+    }
+    return PhoneAgentSnapshot(
+      source: (r['source'] as String?) ?? 'unknown',
+      nodes: list,
+    );
   }
 
   // ── 后台虚拟屏（看不见也能点）────────────────────────────────────
@@ -456,4 +477,81 @@ class PhoneAgentHeadless {
     if (engineConnected) return '引擎就绪，可以建一块看不见的屏了';
     return '引擎未连接';
   }
+}
+
+
+/// 快照里的一个可点元素。
+class PhoneAgentNode {
+  const PhoneAgentNode({
+    required this.text,
+    required this.bounds,
+    required this.cx,
+    required this.cy,
+    required this.clickable,
+    required this.cls,
+    required this.source,
+  });
+
+  /// 元素文字（无障碍的 content-desc 与 text 取其一；OCR 行就是那行字）。
+  final String text;
+
+  /// `[left, top, right, bottom]`，屏幕像素。
+  final List<int> bounds;
+
+  /// 中心点 —— 直接可以拿去点击。
+  final int cx;
+  final int cy;
+
+  /// 系统自标的可点标记（OCR 行恒为 false：识别不出这个）。
+  final bool clickable;
+
+  /// 控件类名（只有无障碍节点有，OCR 行是空串）。
+  final String cls;
+
+  /// `a11y` / `ocr`。
+  final String source;
+
+  /// 解析一条；缺中心点就自己算，连框都没有就当作废（返回 null）。
+  static PhoneAgentNode? fromJson(Map<String, dynamic> j) {
+    final b = <int>[];
+    final rawB = j['bounds'];
+    if (rawB is List) {
+      for (final v in rawB) {
+        if (v is num) b.add(v.toInt());
+      }
+    }
+    final text = (j['text'] as String?) ?? '';
+    if (text.trim().isEmpty && j['clickable'] != true) return null;
+    if (b.length >= 4) {
+      final cx = j['cx'] is num
+          ? (j['cx'] as num).toInt()
+          : ((b[0] + b[2]) ~/ 2);
+      final cy = j['cy'] is num
+          ? (j['cy'] as num).toInt()
+          : ((b[1] + b[3]) ~/ 2);
+      return PhoneAgentNode(
+        text: text,
+        bounds: b.sublist(0, 4),
+        cx: cx,
+        cy: cy,
+        clickable: j['clickable'] == true,
+        cls: (j['cls'] as String?) ?? '',
+        source: (j['source'] as String?) ?? '',
+      );
+    }
+    return null;
+  }
+
+  String get displayText => text.trim().isEmpty ? '（无文字的元素）' : text.trim();
+}
+
+/// 一次快照：来源 + 元素列表。
+class PhoneAgentSnapshot {
+  const PhoneAgentSnapshot({required this.source, required this.nodes});
+
+  /// `a11y` = 无障碍节点；`ocr` = 文字识别行；`unknown` = 原生没说。
+  final String source;
+  final List<PhoneAgentNode> nodes;
+
+  bool get isA11y => source == 'a11y';
 }

@@ -293,15 +293,31 @@ class ModelTestResult {
   final int? latencyMs;
 }
 
-/// **真打一次**最小对话请求，验证「端点 + Key + 这个模型名」三者是否真能用。
+/// 探活的**顺序**（0.86 改）：先读模型清单，清单给不出结论才真发一次对话。
 ///
-/// 为什么不是只测 `/models`：`/models` 只能证明 Key 与端点通，
-/// **证明不了你填的这个模型名能不能跑**（模型名写错是最常见的失败原因），
-/// 而且各服务商 `/models` 的覆盖面并不一致。
+/// ## 为什么改成"读清单"打头
 ///
-/// 为什么用 `POST /chat/completions`：App 的 overlay 就是用
-/// `api: openai-completions` 跑对话的，测试必须和**实际使用的**是同一条路，
-/// 否则"测试通过、对话失败"就成了新的坑。`max_tokens` 压到 16，成本可忽略。
+/// 0.85 及以前这里是**直接**发一次 16 token 的 `chat/completions`。它有两个
+/// 真实代价，都在 2026-11 的事故里露过：
+///   ① **误报**：AMD 那台端点对生成参数挑剔，回 HTTP 400 → 被翻译成"Key 或端点
+///      不对"，用户跑去反复重填 Key，越填越乱（0.85 报告的原文就是这个形状）；
+///   ② **每测一次都真花额度**，哪怕用户只是想确认 Key 填对了。
+///
+/// 所以改成像 dsh-go 那样先 `GET /models`：不消耗 token、也不要求端点接受一次
+/// 真实生成。
+///
+/// ## 那"模型名写错"还查得出来吗
+///
+/// 查得出，靠 [decideAfterListProbe] 两步走：清单里**有**这个 id → 直接通过；
+/// 清单里**没有**（或这家不支持 `/models`、清单是空的）→ 落到原来那条 16 token
+/// 的最小对话。也就是说只有"必须真生成一次才判得准"的情况才花钱。
+///
+/// ## 已知取舍（写在这里，免得以后被当成 bug）
+///
+/// 少数服务商的 `/models` 是**公开**的（不带 Key 也 200）。这种情况下"读清单通过"
+/// 只证明端点通，证不了 Key 对 —— 但真实对话迟早会以 401 暴露，而修复路径就是
+/// 同一个模型面板，用户不会被锁死。这条取舍换到的是：**消掉 400 误报 + 零消耗**。
+///
 /// 已知**在当前地区拿不到、选了也用不了**的模型 —— 拉取列表时直接剔除。
 ///
 /// 为什么要有这张表（2026-10-17 用户原话：「依然能看到那个 free 的模型，选取他依然
@@ -323,6 +339,36 @@ const Set<String> kRegionBlockedModels = <String>{
 List<String> filterRegionBlocked(Iterable<String> ids) =>
     <String>[for (final id in ids) if (!kRegionBlockedModels.contains(id)) id];
 
+/// 清单探活的结论：要么"够了"，要么"还得真发一次"。
+enum ProbeDecision {
+  /// 通过：端点通了、鉴权过了，而且模型名就在清单里（或清单为空但端点活着）。
+  passByList,
+
+  /// 清单给不出结论（不支持 / 空 / 没有这个模型名）→ 发一次最小对话。
+  fallbackToChat,
+}
+
+/// 拿到清单探活的结果之后，下一步该干什么。
+///
+/// 为什么抽成**纯函数**：`testModelConnection` 整体要发网络，单测里只能起服务器；
+/// 而"清单里没有这个模型名时到底该不该再花钱发一次对话"是**产品判断**，
+/// 它必须能被一行断言钉住（见 `test/model_probe_test.dart`）。
+ProbeDecision decideAfterListProbe({
+  required bool listOk,
+  required List<String> ids,
+  required String modelId,
+}) {
+  if (!listOk) return ProbeDecision.fallbackToChat;
+  // 空清单：只能证明"端点通、鉴权过"。这已经足以消掉 400 误报，而且不再花钱。
+  if (ids.isEmpty) return ProbeDecision.passByList;
+  // 清单非空：模型名在其中才算过 —— 模型名写错是最常见的失败原因，
+  // 这条判据比"随便回句话"更准（回话只能证明清单里的**某一个**能跑）。
+  return ids.contains(modelId.trim())
+      ? ProbeDecision.passByList
+      : ProbeDecision.fallbackToChat;
+}
+
+/// 探活：先读清单（零消耗），给不出结论才真发一次 16 token 的对话。
 Future<ModelTestResult> testModelConnection({
   required String baseUrl,
   required String apiKey,
@@ -339,8 +385,116 @@ Future<ModelTestResult> testModelConnection({
     );
   }
 
-  final uri =
-      Uri.parse('${base.replaceAll(RegExp(r'/+$'), '')}/chat/completions');
+  // ① 读清单（不花钱）。
+  final probe = await _probeModelList(base: base, apiKey: key, timeout: timeout);
+  if (probe.authFailed) {
+    // 401/402/403/429：Key、额度、限流这类问题，再发对话也是同一个结果 —— 直接报。
+    debugPrint('[dsh-models] 清单探活判定鉴权/额度失败（HTTP 由响应给出）');
+    return ModelTestResult(
+      ok: false,
+      latencyMs: probe.latencyMs,
+      error: probe.error,
+    );
+  }
+  final decision = decideAfterListProbe(
+    listOk: probe.ok,
+    ids: probe.ids,
+    modelId: model,
+  );
+  if (decision == ProbeDecision.passByList) {
+    debugPrint('[dsh-models] 连通性测试通过（读模型清单，零消耗）'
+        ' ${probe.latencyMs}ms model=$model 清单=${probe.ids.length} 条');
+    return ModelTestResult(ok: true, latencyMs: probe.latencyMs);
+  }
+  debugPrint('[dsh-models] 清单没给出结论（ok=${probe.ok} '
+      '清单=${probe.ids.length} 条 命中=${probe.ids.contains(model)}）'
+      ' → 落到最小对话探活');
+  return _chatProbe(base: base, key: key, model: model, timeout: timeout);
+}
+
+/// 一次 `GET /models` 的结果。
+class _ListProbe {
+  const _ListProbe({
+    this.ok = false,
+    this.authFailed = false,
+    this.ids = const <String>[],
+    this.error,
+    this.latencyMs,
+  });
+
+  /// 200 且（尽力）解析过 —— 端点与鉴权都通了。
+  final bool ok;
+
+  /// 401/402/403/429：鉴权、额度或限流问题，**不必**再发对话。
+  final bool authFailed;
+
+  final List<String> ids;
+  final ApiErrorText? error;
+  final int? latencyMs;
+}
+
+Future<_ListProbe> _probeModelList({
+  required String base,
+  required String apiKey,
+  required Duration timeout,
+}) async {
+  final uri = Uri.parse('${base.replaceAll(RegExp(r'/+$'), '')}/models');
+  final client = HttpClient()..connectionTimeout = timeout;
+  final sw = Stopwatch()..start();
+  try {
+    final request = await client.getUrl(uri).timeout(timeout);
+    request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $apiKey');
+    request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+    request.headers.set(HttpHeaders.userAgentHeader, 'paopaocat-dsh-mobile');
+    final response = await request.close().timeout(timeout);
+    final bytes = await response
+        .fold<List<int>>(<int>[], (acc, chunk) => acc..addAll(chunk));
+    final body = utf8.decode(bytes, allowMalformed: true);
+    sw.stop();
+
+    if (response.statusCode == 200) {
+      var ids = const <String>[];
+      try {
+        ids = <String>[for (final m in parseModelList(body)) m.id];
+      } catch (_) {
+        // 200 但不是 JSON：能 200 就说明端点活、鉴权大概率对。
+        // 当成"清单为空"交给 [decideAfterListProbe]（它会直接通过）。
+      }
+      return _ListProbe(ok: true, ids: ids, latencyMs: sw.elapsedMilliseconds);
+    }
+    const fatal = <int>{401, 402, 403, 429};
+    if (fatal.contains(response.statusCode)) {
+      debugPrint('[dsh-models] 清单探活失败 HTTP ${response.statusCode} url=$uri');
+      return _ListProbe(
+        authFailed: true,
+        latencyMs: sw.elapsedMilliseconds,
+        error: translateHttpError(statusCode: response.statusCode, body: body),
+      );
+    }
+    debugPrint('[dsh-models] /models 不可用或异常 HTTP ${response.statusCode}'
+        ' url=$uri → 落到对话探活');
+    return const _ListProbe();
+  } catch (e) {
+    sw.stop();
+    debugPrint('[dsh-models] 清单探活抛异常：$e → 落到对话探活');
+    return const _ListProbe();
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// 真打一次最小对话（老路，只在清单给不出结论时才走）。
+///
+/// 为什么保留：模型名写错、或这家 `/models` 覆盖不全时，只有真发一次才能判定；
+/// 而且 App 的 overlay 就是 `api: openai-completions`，这条路与真实对话完全同构。
+/// `max_tokens` 压到 16，成本可忽略。
+Future<ModelTestResult> _chatProbe({
+  required String base,
+  required String key,
+  required String model,
+  required Duration timeout,
+}) async {
+  final uri = Uri.parse('${base.replaceAll(RegExp(r'/+$'), '')}/chat/completions');
   final client = HttpClient()..connectionTimeout = timeout;
   final sw = Stopwatch()..start();
   try {
@@ -352,10 +506,9 @@ Future<ModelTestResult> testModelConnection({
     //   {"type":"error","error":{"type":"MissingSessionID",
     //    "message":"Request is missing x-opencode-session and cannot be routed efficiently."}}）
     //
-    // 为什么必须在这里补：探活是 **App 自己发的** HTTP，而真正对话是 **DSH** 发的
+    // 为什么必须补：探活是 **App 自己发的** HTTP，而真正对话是 **DSH** 发的
     // （它内置的 provider 会自动加这个头）。不补的话结果就是
     // **「测试永远不过、但实际能用」** —— 用户被误导去怀疑 Key。
-    // 值用一次性的探活 id 就够（OpenCode 只是拿它做按会话路由）。
     if (uri.host.contains('opencode')) {
       request.headers.set('x-opencode-session',
           'dsh-probe-${DateTime.now().microsecondsSinceEpoch}');
@@ -378,14 +531,14 @@ Future<ModelTestResult> testModelConnection({
     sw.stop();
 
     if (response.statusCode != 200) {
-      debugPrint('[dsh-models] 连通性测试失败 HTTP ${response.statusCode} url=$uri');
+      debugPrint('[dsh-models] 对话探活失败 HTTP ${response.statusCode} url=$uri');
       return ModelTestResult(
         ok: false,
         latencyMs: sw.elapsedMilliseconds,
         error: translateHttpError(statusCode: response.statusCode, body: body),
       );
     }
-    debugPrint('[dsh-models] 连通性测试通过 ${sw.elapsedMilliseconds}ms model=$model');
+    debugPrint('[dsh-models] 对话探活通过 ${sw.elapsedMilliseconds}ms model=$model');
     return ModelTestResult(
       ok: true,
       latencyMs: sw.elapsedMilliseconds,

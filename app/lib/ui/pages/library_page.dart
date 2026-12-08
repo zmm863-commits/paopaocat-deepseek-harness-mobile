@@ -128,8 +128,17 @@ class _LibraryPageState extends State<LibraryPage> {
       // 完全不看我们 overlay 里配的 `config.workspace`。所以光改配置救不了**已经跑过的设备**。
       // 与其和它抢工作区，不如在资料库这边**把它的目录也一并列出来**（加 `Bot/` 前缀区分）。
       final botRoot = '$filesDir/dshhome/bot/workspace';
+      // ⚠️ **同时扫 App 自己的媒体目录**（2026-12-08 真机反馈：「资料库找不到视频」）。
+      //
+      // 创作台生图/生视频把产物落在 `<filesDir>/media/{image,video}`（见
+      // `MediaService.rootDir`），而本页原来只扫工作区 → **生成的视频在资料库
+      // 的「最近/我的资料」里根本不存在**，只能从右上角那个不起眼的「作品」按钮
+      // 里找。用户按"找文件"的直觉来资料库，就该看得见。
+      // 与 Bot 工作区同一处理：列出来、加 `影视/` 前缀标清来源。
+      final mediaRoot = '$filesDir/media';
       final primary = await LibraryScanner.scan(resolved.path);
       final botScan = await LibraryScanner.scan(botRoot);
+      final mediaScan = await LibraryScanner.scan(mediaRoot);
       final merged = <LibraryEntry>[
         ...primary.entries,
         for (final e in botScan.entries)
@@ -140,19 +149,36 @@ class _LibraryPageState extends State<LibraryPage> {
             size: e.size,
             modified: e.modified,
           ),
+        for (final e in mediaScan.entries)
+          LibraryEntry(
+            name: e.name,
+            relativePath: '影视/${e.relativePath}',
+            absolutePath: e.absolutePath,
+            size: e.size,
+            modified: e.modified,
+          ),
       ];
       final scan = LibraryScan(
         root: primary.root,
         rootExists: primary.rootExists,
         entries: merged,
-        truncated: primary.truncated || botScan.truncated,
-        dirsVisited: primary.dirsVisited + botScan.dirsVisited,
-        dirsSkipped: primary.dirsSkipped + botScan.dirsSkipped,
-        errors: <String>[...primary.errors, ...botScan.errors],
-        elapsed: primary.elapsed + botScan.elapsed,
+        truncated: primary.truncated || botScan.truncated || mediaScan.truncated,
+        dirsVisited:
+            primary.dirsVisited + botScan.dirsVisited + mediaScan.dirsVisited,
+        dirsSkipped:
+            primary.dirsSkipped + botScan.dirsSkipped + mediaScan.dirsSkipped,
+        errors: <String>[
+          ...primary.errors,
+          ...botScan.errors,
+          ...mediaScan.errors
+        ],
+        elapsed: primary.elapsed + botScan.elapsed + mediaScan.elapsed,
       );
       if (botScan.entries.isNotEmpty) {
         debugPrint('[dsh-library] 另从 Bot 工作区并入 ${botScan.entries.length} 个文件（$botRoot）');
+      }
+      if (mediaScan.entries.isNotEmpty) {
+        debugPrint('[dsh-library] 另从媒体目录并入 ${mediaScan.entries.length} 个文件（$mediaRoot）');
       }
       debugPrint(
         '[dsh-library] 工作区=${resolved.path}（${resolved.source}）'

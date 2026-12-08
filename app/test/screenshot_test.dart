@@ -19,6 +19,7 @@
 ///
 /// 为什么不用 `matchesGoldenFile`：它按**逻辑尺寸**出图（412×915），给公众号偏小。
 /// 这里用 `RepaintBoundary.toImage(pixelRatio: 3)` 直接拿物理像素。
+@Tags(<String>['shots'])
 library;
 
 import 'dart:io';

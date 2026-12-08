@@ -71,12 +71,51 @@ class DshSectionTitle extends StatelessWidget {
 /// 可折叠板块：标题与箭头一起渲染，展开才显示内容；收起时画一条分隔线。
 ///
 /// 默认**收起** —— 用户要的是"下拉"，不是默认全摊开（这是本项目的既有约定）。
+/// 折叠态必须能扛住"被 ListView 回收"（0.86，用户 2026-11-28 真机反馈）。
+///
+/// ## 症状
+///
+/// 「打开外观，快速滑动，就看见外观设置页面关闭了」；
+/// 「设置页面经常性抖动、快速滑屏经常跳出到设置的最初页面」。
+///
+/// ## 根因
+///
+/// 设置页是 `ListView(children: [...])` —— 滚出屏幕的子项会被**销毁**
+/// （没有 AutomaticKeepAliveKey、也不是 keep-alive 的 sliver），
+/// State 里那个 `_open` 就跟着没了：再滚回来，面板是"初次打开"的样子（收起）。
+/// 展开/收起还会改变子项高度 → 滚动偏移被夹回 → 看起来像"跳回最初页面"。
+///
+/// ## 为什么用 PageStorage 而不是 KeepAlive
+///
+/// PageStorage 存在**路由自己的桶**里，子项被销毁也不丢；KeepAlive 会让整页
+/// 所有子项常驻内存，对这种长列表代价太大。
+///
+/// ⚠️ 读写的 context 必须是**带着 PageStorageKey 的那棵子树之内**的 ctx
+/// —— 所以下面两处都用 `KeyedSubtree(key: PageStorageKey(...)) + Builder` 包一层。
+bool? _readOpenState(BuildContext ctx, String id) {
+  // ⚠️ 必须用**显式 identifier**：默认的标识符是"从 context 往上收集的
+  // PageStorageKey 链"。0.86 第一版把 KeyedSubtree(PageStorageKey) 插进了
+  // 设置页，结果 Agnes 卡里 TextField 的**内部滚动条**挂载时，它的 key 链
+  // 与我们写 bool 的链完全相同 → ScrollPosition.restoreScrollOffset 把 bool
+  // 当 double? 读 → `type 'bool' is not a subtype of type 'double?'` →
+  // debug 模式渲染巨大的红底黄字 ErrorWidget，把「测试并保存」顶出屏幕
+  // （2026-11-30 鸿蒙真机，OCR + hilog 栈定位）。
+  // 显式 identifier 不参与 key 链，就不可能与任何滚动组件相撞。
+  final v = PageStorage.maybeOf(ctx)?.readState(ctx, identifier: id);
+  return v is bool ? v : null;
+}
+
+void _writeOpenState(BuildContext ctx, String id, bool open) {
+  PageStorage.maybeOf(ctx)?.writeState(ctx, open, identifier: id);
+}
+
 class DshCollapsibleSection extends StatefulWidget {
   const DshCollapsibleSection({
     super.key,
     required this.title,
     required this.child,
     this.initiallyOpen = false,
+    this.persistOpen = false,
   });
 
   final String title;
@@ -85,6 +124,13 @@ class DshCollapsibleSection extends StatefulWidget {
   /// 极少数情况需要默认展开（例如"服务状态"这种一眼要看的东西）。
   final bool initiallyOpen;
 
+  /// 折叠态要不要"活过被 ListView 回收"（见 [_readOpenState]）。
+  ///
+  /// 默认 **false**：多数页面里"离开就收起"是**有意**的产品行为
+  /// （创作台入口屏的测试就断言了这一点：从详情页回来，分组是收起的）。
+  /// 只有**设置页**需要它 —— 那里的问题是"滑动时面板自己关了"，不是"回来该收起"。
+  final bool persistOpen;
+
   @override
   State<DshCollapsibleSection> createState() => _DshCollapsibleSectionState();
 }
@@ -92,8 +138,26 @@ class DshCollapsibleSection extends StatefulWidget {
 class _DshCollapsibleSectionState extends State<DshCollapsibleSection> {
   late bool _open = widget.initiallyOpen;
 
+  /// 恢复只做一次（见 [_readOpenState] 的说明）。
+  bool _restored = false;
+
   @override
   Widget build(BuildContext context) {
+    if (!widget.persistOpen) return _buildCollapsible();
+    if (!_restored) {
+      _restored = true;
+      final saved = _readOpenState(context, 'dsh-open:${widget.title}');
+      if (saved != null) _open = saved;
+    }
+    return _buildCollapsible();
+  }
+
+  void _toggle() {
+    setState(() => _open = !_open);
+    _writeOpenState(context, 'dsh-open:${widget.title}', _open);
+  }
+
+  Widget _buildCollapsible() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
@@ -101,7 +165,7 @@ class _DshCollapsibleSectionState extends State<DshCollapsibleSection> {
           button: true,
           label: '${widget.title}，${_open ? '已展开' : '已收起'}',
           child: InkWell(
-            onTap: () => setState(() => _open = !_open),
+            onTap: _toggle,
             borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
             child: Padding(
               padding: const EdgeInsets.fromLTRB(2, 10, 2, 10),
@@ -157,6 +221,7 @@ class DshGroupSection extends StatefulWidget {
     required this.title,
     required this.children,
     this.initiallyOpen = false,
+    this.persistOpen = false,
   });
 
   final String title;
@@ -166,6 +231,9 @@ class DshGroupSection extends StatefulWidget {
 
   final bool initiallyOpen;
 
+  /// 与 [DshCollapsibleSection.persistOpen] 同一件事（设置页用）。
+  final bool persistOpen;
+
   @override
   State<DshGroupSection> createState() => _DshGroupSectionState();
 }
@@ -173,8 +241,26 @@ class DshGroupSection extends StatefulWidget {
 class _DshGroupSectionState extends State<DshGroupSection> {
   late bool _open = widget.initiallyOpen;
 
+  /// 同 [_DshCollapsibleSectionState]：组也要能扛住被 ListView 回收。
+  bool _restored = false;
+
   @override
   Widget build(BuildContext context) {
+    if (!widget.persistOpen) return _buildGroup();
+    if (!_restored) {
+      _restored = true;
+      final saved = _readOpenState(context, 'dsh-group-open:${widget.title}');
+      if (saved != null) _open = saved;
+    }
+    return _buildGroup();
+  }
+
+  void _toggle() {
+    setState(() => _open = !_open);
+    _writeOpenState(context, 'dsh-group-open:${widget.title}', _open);
+  }
+
+  Widget _buildGroup() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
@@ -182,7 +268,7 @@ class _DshGroupSectionState extends State<DshGroupSection> {
           button: true,
           label: '${widget.title}，${_open ? '已展开' : '已收起'}',
           child: InkWell(
-            onTap: () => setState(() => _open = !_open),
+            onTap: _toggle,
             borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
             child: Container(
               padding: const EdgeInsets.fromLTRB(10, 12, 8, 12),

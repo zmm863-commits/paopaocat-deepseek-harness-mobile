@@ -129,6 +129,12 @@ class StudioServer {
     for (final a in assets) {
       final rel = a.substring(assetPrefix.length);
       if (rel.isEmpty) continue;
+      // ⚠️ 2026-11-26 真机：AssetManifest 会把以 `.` 开头的文件（Next 导出产物里的
+      //    `.nojekyll`，GitHub Pages 用的）列进来，但 **Flutter 不会把它打进 bundle**，
+      //    于是 rootBundle.load 必抛「Unable to load asset: assets/studio/.nojekyll」，
+      //    整页打不开（用户看到的就是「APP界面设计台打不开」）。产物里已删掉那两个
+      //    dotfile；这里再兜一层，免得下次从网页仓库同步又把它带回来。
+      if (rel.split('/').last.startsWith('.')) continue;
       final out = File('${root.path}/$rel');
       out.parent.createSync(recursive: true);
       final data = await rootBundle.load(a);

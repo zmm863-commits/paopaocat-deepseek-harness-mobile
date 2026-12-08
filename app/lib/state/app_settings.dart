@@ -86,12 +86,6 @@ class AppSettings extends ChangeNotifier {
   /// 关掉就是"会话不带联网搜索工具"。
   static const String _kAnysearchEnabled = 'dsh_anysearch_enabled';
 
-  /// 「左右滑动切换页面」（默认**开**）。
-  ///
-  /// 关掉之后壳层不接横向拖动 —— 只点底部标签切页。用户 2026-10-20 反馈：
-  /// 在 Bot 页上太容易误触到别的页签（网页里本来就有自己的横滑/滚动）。
-  static const String _kSwipeSwitch = 'dsh_swipe_switch';
-
   /// 「后台运行」（2026-11-02 用户要求）：**默认开**。
   ///
   /// 控制一个常驻前台服务（`WebBridgeService`），让 App 切后台/熄屏后不被系统
@@ -205,9 +199,6 @@ class AppSettings extends ChangeNotifier {
   /// phone-agent.json 时会看到 enabled:false，各技能据此拒调。
   bool _phoneAgentEnabled = false;
   bool get phoneAgentEnabled => _phoneAgentEnabled;
-
-  /// 左右滑动切换页面（见 [_kSwipeSwitch]）。**默认开**。
-  bool _swipeSwitch = true;
 
   /// 「后台运行」是否开启 —— **默认 true**，见 [_kBackgroundKeepAlive]。
   bool _backgroundKeepAlive = true;
@@ -336,9 +327,6 @@ class AppSettings extends ChangeNotifier {
 
   /// 「会话里提供子智能体工具」是否开启 —— **默认 true**，见 [_kSubagentEnabled]。
   bool get subagentEnabled => _subagentEnabled;
-
-  /// 左右滑动切换页面是否开启 —— **默认 true**，见 [_kSwipeSwitch]。
-  bool get swipeSwitch => _swipeSwitch;
 
   /// 「后台运行」是否开启 —— **默认 true**，见 [_kBackgroundKeepAlive]。
   bool get backgroundKeepAlive => _backgroundKeepAlive;
@@ -515,7 +503,6 @@ class AppSettings extends ChangeNotifier {
       _polliEnabled = prefs.getBool(_kPolliEnabled) ?? true;
       // 同上：默认开（匿名可用，不用填任何东西）。
       _anysearchEnabled = prefs.getBool(_kAnysearchEnabled) ?? true;
-      _swipeSwitch = prefs.getBool(_kSwipeSwitch) ?? true;
       // 后台运行默认开 —— 装完就有效，不用用户先去设置里找开关。
       _backgroundKeepAlive = prefs.getBool(_kBackgroundKeepAlive) ?? true;
       // 出厂就是提供子智能体的，所以默认 true。
@@ -702,23 +689,6 @@ class AppSettings extends ChangeNotifier {
     }
   }
 
-  /// 开/关「会话里能联网搜索」（AnySearch）。
-  ///
-  /// ⚠️ 真正的生效点是**下一个会话进程**（`session/new` 时才把 mcpServers 发过去），
-  /// 与模型/皮肤那类"立刻生效"的设置不同 —— 界面上的说明要如实写。
-  /// 开关「左右滑动切换页面」。
-  Future<void> setSwipeSwitch(bool v) async {
-    if (v == _swipeSwitch) return;
-    _swipeSwitch = v;
-    notifyListeners();
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(_kSwipeSwitch, v);
-    } catch (e) {
-      debugPrint('[dsh-settings] 保存滑动开关失败：$e');
-    }
-  }
-
   /// 「屏幕助手」总开关（见 [_phoneAgentEnabled]）。
   Future<void> setPhoneAgentEnabled(bool v) async {
     if (v == _phoneAgentEnabled) return;
@@ -732,6 +702,10 @@ class AppSettings extends ChangeNotifier {
     }
   }
 
+  /// 开/关「会话里能联网搜索」（AnySearch）。
+  ///
+  /// ⚠️ 真正的生效点是**下一个会话进程**（`session/new` 时才把 mcpServers 发过去），
+  /// 与模型/皮肤那类"立刻生效"的设置不同 —— 界面上的说明要如实写。
   Future<void> setAnysearchEnabled(bool v) async {
     if (v == _anysearchEnabled) return;
     _anysearchEnabled = v;

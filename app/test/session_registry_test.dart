@@ -14,6 +14,7 @@ import 'dart:io';
 
 import 'package:dsh_mobile/data/artifacts.dart';
 import 'package:dsh_mobile/local/acp_client.dart';
+import 'package:dsh_mobile/local/acp_io.dart';
 import 'package:dsh_mobile/state/session_registry.dart';
 import 'package:dsh_mobile/ui/widgets/message_stream.dart'
     show ChatMsg, ChatRole;
@@ -21,7 +22,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 Future<AcpClient> _fakeAcp() async {
   final p = await Process.start('sleep', <String>['60']);
-  return AcpClient(process: p);
+  return AcpClient(io: ProcessAcpIo(p));
 }
 
 /// 进程还活着吗？
@@ -30,7 +31,9 @@ Future<AcpClient> _fakeAcp() async {
 /// 完成，要么永远不完成 —— 所以"在超时前拿到退出码"才是"已经死了"的判据。
 Future<bool> _alive(AcpClient acp, {int ms = 200}) async {
   try {
-    await acp.process.exitCode.timeout(Duration(milliseconds: ms));
+    final io = acp.io;
+    if (io is! ProcessAcpIo) return true;
+    await io.process.exitCode.timeout(Duration(milliseconds: ms));
     return false;
   } on TimeoutException {
     return true;

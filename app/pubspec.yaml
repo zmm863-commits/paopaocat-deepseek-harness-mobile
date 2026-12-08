@@ -1,7 +1,7 @@
 name: dsh_mobile
 description: "DSH Mobile —— 远程使用电脑上的 DSH Agent（会话、流式消息、工具卡片、命令审批）"
 publish_to: 'none'
-version: 0.0.85+256
+version: 0.0.87+258
 
 environment:
   sdk: ^3.0.0
@@ -70,6 +70,12 @@ flutter:
     #   rotate-proxy.mjs      → 本地模型轮换代理（用户第 6 条反馈）
     #   make-image.mjs / make-video.mjs → 内置 Agnes 免费生图 / 生视频（第 7 条）
     - assets/toolbox/
+    # 鸿蒙（jitless）用的 undici 替代实现：undici 8 发请求时会 `new
+    # WebAssembly.Module(llhttp)`，而鸿蒙只能 `--jitless` 跑 → WebAssembly 是
+    # undefined → 那一行没有 try/catch → 进程 abort → App 闪退。
+    # 这个目录被复制到 <runtime>/node_modules/undici，用 node:http(s) 顶上。
+    # ⚠️ Flutter assets 不递归，子目录必须单列。
+    - assets/toolbox/ohos-undici-shim/
     # 本机离线配音要用的解包器（`untar-bz2.mjs`）依赖一份 vendor 的 bz2 解码库。
     # ⚠️ 与技能那边**同一条铁律**：Flutter 的 assets **不进子目录**，
     #    所以这两个目录必须逐个列 —— 少一行，手机上 `require` 就会失败，
@@ -216,3 +222,8 @@ flutter:
 # 这个 Flutter 版本下本身就不行。所以直接钉回 2.4.28。
 dependency_overrides:
   shared_preferences_android: 2.4.28
+  # 鸿蒙补丁：flutter_secure_storage 9.x 的 _selectOptions 在未知平台上抛
+  # `UnsupportedError('unsupported_platform')`（鸿蒙上 isAndroid/isIOS 全 false）。
+  # 项目内 vendor 一份并补上 `operatingSystem == 'ohos'` 分支，走 Android 选项。
+  flutter_secure_storage:
+    path: packages/flutter_secure_storage

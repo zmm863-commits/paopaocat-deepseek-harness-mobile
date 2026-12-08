@@ -2,11 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
+
 import 'package:flutter/foundation.dart'
     show ValueNotifier, debugPrint, visibleForTesting;
 
 import '../data/atomic_file.dart';
 import '../data/configured_models.dart';
+import '../state/provider_keys.dart';
 import 'diagnostics_log.dart';
 import 'dsh_runtime.dart';
 
@@ -255,54 +258,281 @@ class BotServer {
     return wrapper.path;
   }
 
+  /// 往运行时的 `node_modules/undici` 放一个**替身包**（2026-11-29，鸿蒙专用）。
+  ///
+  /// ## 为什么是"放包"而不是"打补丁/装钩子"
+  ///
+  /// 崩溃链：`dsh-http-proxy` / `dsh-web-fetch-http` 里写的是
+  /// `await import("undici")`（**不是** `require`），所以：
+  ///   * CJS 的 `Module._load` 拦截抓不到（ESM 不走它）；
+  ///   * `module.register()` 的钩子从 `--require` 里注册会抛 resolveSync 错，
+  ///     还会连带把 node-fetch 的 require 弄失败（**更糟**，会把整个 App 带崩）。
+  ///
+  /// 而 Node 的解析顺序里，**真实存在的 `node_modules/undici` 优先于内置模块**
+  /// （本机实测：放一个假包后 `await import("undici")` 拿到的就是假的）。
+  /// 所以往 <runtime>/node_modules/undici 落两个文件（ESM + CJS 双格式），
+  /// ACP 与 Bot 两条路都不会再加载 node 内部的 undici —— **不需要 WASM/JIT**。
+  ///
+  /// 代价（必须记住）：`Agent/Pool/ProxyAgent` 只是空壳 →
+  /// **代理与 HTTP/2 会退化成直连 + 普通 fetch**，node 日志里会写一行提示。
+  /// ⚠️ **实验用，默认不调用**（见调用处 2026-11-30 的说明）。
+  /// 把**误装**的 undici 替身包清掉，让运行时自带的真 undici 回来。
+  ///
+  /// 背景（2026-11-30 真机定位）：我一度往 `<runtime>/node_modules/undici` 写过
+  /// 替身包，用来绕开 jitless 下 undici 的 WASM 崩溃。实测这条路**弊大于利**：
+  /// Bot 页的网页服务需要真的 undici（WebSocket / 流式），换成空壳后 node 直接
+  /// abort → 整个 App 闪退。更麻烦的是：运行时的 `node_modules` 只在**首次安装**
+  /// 时解压，所以就算把写替身的代码删了，旧安装里的替身**还会一直在**。
+  /// 所以这里做一次自愈：发现是我们写的替身包（看 package.json 的版本标记）就删掉。
+  static Future<void> repairStaleUndiciStub(DshRuntime runtime) async {
+    try {
+      final dir = Directory('${runtime.runtimeRoot}/node_modules/undici');
+      final pkg = File('${dir.path}/package.json');
+      if (!pkg.existsSync()) return;
+      final raw = pkg.readAsStringSync();
+      // 只清我们自己写的**旧空壳**；当前这版替代实现（dsh-ohos-shim）要保留。
+      final isOurOldStub = raw.contains('dsh-ohos-stub') && !raw.contains('dsh-ohos-shim');
+      if (!isOurOldStub) return;
+      dir.deleteSync(recursive: true);
+      DiagnosticsLog.add('dsh-bot', '已清除过期的 undici 替身包：${dir.path}');
+    } catch (e) {
+      DiagnosticsLog.add('dsh-bot', '清除 undici 替身包失败：$e');
+    }
+  }
+
+  /// 把随包的 **undici 替代实现**装进 `<runtime>/node_modules/undici`。
+  ///
+  /// 为什么需要（2026-12-01 真机 + 源码定位，这是整条鸿蒙链的最后一颗钉子）：
+  ///   undici 8 在**第一次发请求**时会 `new WebAssembly.Module(llhttp)`
+  ///   （`lib/dispatcher/client-h1.js:100`，**那一行没有 try/catch**）。鸿蒙的 W^X
+  ///   让 libnode 只能 `--jitless` 跑，`WebAssembly` 是 undefined → 抛 TypeError
+  ///   → node 进程 abort → Flutter App 一起闪退。真机现象就是：Bot 页能开、
+  ///   能打字、能点发送，**消息一发出去 App 就没了**。
+  ///
+  /// 替代实现是 `assets/toolbox/ohos-undici-shim/`（用 node:http/https 重写的
+  /// fetch / request / Agent / Pool / ProxyAgent / 全局 dispatcher），全程不碰 WASM。
+  /// 它先在电脑上用 `node --jitless` 验证过（流式 SSE 200 / 67 个事件，模型清单 200）。
+  static Future<void> ensureUndiciStubPackage(DshRuntime runtime) async {
+    try {
+      final dir = Directory('${runtime.runtimeRoot}/node_modules/undici');
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      const files = <String>['package.json', 'index.cjs', 'index.mjs'];
+      var written = 0;
+      for (final name in files) {
+        final src = File('${runtime.toolboxDir}/ohos-undici-shim/$name');
+        final body = src.existsSync()
+            ? src.readAsStringSync()
+            : await rootBundle.loadString('assets/toolbox/ohos-undici-shim/$name');
+        final f = File('${dir.path}/$name');
+        if (f.existsSync() && f.readAsStringSync() == body) continue;
+        f.writeAsStringSync(body);
+        written += 1;
+      }
+      if (written > 0) {
+        DiagnosticsLog.add('dsh-bot', '已装 undici 替代实现（$written 个文件）：${dir.path}');
+        // 同步进 hilog：这一步装没装上，决定了「发消息闪退/卡住」的排查方向。
+        debugPrint('[undici-shim] 已装 $written 个文件 -> ${dir.path}');
+      }
+      _undiciStubReady = true;
+    } catch (e) {
+      DiagnosticsLog.add('dsh-bot', '装 undici 替代实现失败：$e');
+    }
+  }
+
+  /// 替身包是否已就绪（Bot 页起 node 前会先确保它）。
+  static bool _undiciStubReady = false;
+  static bool get undiciStubReady => _undiciStubReady;
+
   /// 鸿蒙 `--jitless` 运行时补丁（最关键的一块）。
   ///
-  /// 背景链（真机 probeMemory 实测）：
+  /// 背景链（真机 probeMemory + 2026-11-21 实测）：
   ///   1. 鸿蒙 W^X 策略拒绝 PROT_EXEC（mmap/mprotect 都返回 EINVAL）⇒ 必须 --jitless
-  ///   2. --jitless 连带禁用 WebAssembly，而 node 内置 undici 的 llhttp 是 WASM
-  ///   3. 两处触发点：
-  ///      A. ESM 加载 node:http 时 syncExports 遍历导出 → 命中 WebSocket getter
-  ///         → lazyUndici() → 加载内置 undici → 崩
-  ///      B. globalThis.fetch 本身就是内置 undici 的 lazy getter，读它就加载
-  ///   ⇒ 本 shim 在 CJS 阶段拆 A 的 getter、把 B 换成 node-fetch（纯 JS 走
-  ///     node:http，零 undici 依赖；runtime 自带 3.3.2）。
+  ///   2. --jitless 连带禁用 WebAssembly，而 node 内置 undici 的 llhttp 是 WASM 编译的
+  ///   3. 一旦有代码走 undici → `dsh: fatal load failure: WebAssembly is not defined`
+  ///      → 随后进程 SIGABRT（真机现象：一发消息 Bot 就整个挂掉）
+  ///   4. 本机验证：node-fetch（纯 JS，只依赖 node:http）在 --jitless 下**完全可用**
   ///
-  /// ⚠️ 覆盖 fetch 必须「直接赋值」，**不能用 Object.defineProperty** ——
-  ///    后者会触发 realm 的 syncExports，反而把 fetch getter 求值掉（实测踩过）。
+  /// 本补丁三层防线：
+  ///   A. 拆掉 node:http/https 上会 lazy 触发 undici 的 getter
+  ///   B. 用 node-fetch 顶替 globalThis.fetch（defineProperty 钉死 + 复核）
+  ///   C. Module._load 拦截 undici 的 require（给一个够用的替身）
   static Future<String> ensureOhosJitlessShim(DshRuntime runtime) async {
+    // 先自愈：清掉历史版本误装的**空壳**替身包，再装功能完整的替代实现。
+    await repairStaleUndiciStub(runtime);
+    if (_hostedOnOhos()) await ensureUndiciStubPackage(runtime);
     final shim = File('${runtime.runtimeRoot}/lib/jitless-shim.cjs');
-    const body = "// 鸿蒙 --jitless 运行时补丁（--require 加载，必须最先）\n"
-        "'use strict';\n"
-        "const path = require('node:path');\n"
-        "// A. 拆掉会拉 undici 的 lazy getter（保留 globalAgent/maxHeaderSize 等功能）\n"
-        "const UNDICI_EXPORTS = ['WebSocket', 'CloseEvent', 'MessageEvent'];\n"
-        "for (const name of ['node:http', 'node:https']) {\n"
-        "  try {\n"
-        "    const m = require(name);\n"
-        "    for (const key of UNDICI_EXPORTS) {\n"
-        "      const d = Object.getOwnPropertyDescriptor(m, key);\n"
-        "      if (d && typeof d.get === 'function') {\n"
-        "        Object.defineProperty(m, key, { value: undefined, writable: true, configurable: true });\n"
-        "      }\n"
-        "    }\n"
-        "  } catch (e) { /* 模块不存在就跳过 */ }\n"
-        "}\n"
-        "// B. 用 node-fetch 接管 fetch（v3 是 ESM；node 22.12+/24 支持 CJS require(ESM)）\n"
-        "try {\n"
-        "  const nfPath = path.join(__dirname, '..', 'node_modules', 'node-fetch', 'src', 'index.js');\n"
-        "  const nf = require(nfPath);\n"
-        "  globalThis.fetch = nf.default ?? nf;\n"
-        "  if (nf.Headers) globalThis.Headers = nf.Headers;\n"
-        "  if (nf.Request) globalThis.Request = nf.Request;\n"
-        "  if (nf.Response) globalThis.Response = nf.Response;\n"
-        "  process.stderr.write('[jitless-shim] node-fetch 已接管 fetch，undici 不会被加载\\n');\n"
-        "} catch (e) {\n"
-        "  process.stderr.write('[jitless-shim] node-fetch 接管失败: ' + (e && e.message) + '\\n');\n"
-        "}\n";
+    // ⚠️ 用 raw 多行字符串：之前逐个字符串拼接转义层层叠加，写出来的 JS 是坏的
+    //    （`\\s+` 变成字面反斜杠，shim 语法错误 → node 根本起不来）。
+    const body = r"""
+'use strict';
+const path = require('node:path');
+
+// ── C. 拦截 undici 的 require（给替身，别让它真加载）──────────────────────
+try {
+  const Module = require('node:module');
+  const origLoad = Module._load;
+  const stub = {
+    fetch: (...a) => globalThis.fetch(...a),
+    request: (...a) => globalThis.fetch(...a),
+    Agent: class Agent {},
+    Pool: class Pool {},
+    Dispatcher: class Dispatcher {},
+    ProxyAgent: class ProxyAgent {},
+    setGlobalDispatcher: () => {},
+    getGlobalDispatcher: () => null,
+  };
+  Module._load = function (request, parent, isMain) {
+    if (typeof request === 'string' && request.indexOf('undici') >= 0) {
+      if (!global.__dshUndiciLogged) {
+        global.__dshUndiciLogged = true;
+        process.stderr.write('[jitless-shim] 拦截 undici: ' + request +
+          ' <- ' + ((parent && parent.filename) || '?') + '\n');
+      }
+      return stub;
+    }
+    return origLoad.apply(this, arguments);
+  };
+  process.stderr.write('[jitless-shim] undici 加载已拦截\n');
+} catch (e) {
+  process.stderr.write('[jitless-shim] 拦截 undici 失败: ' + (e && e.message) + '\n');
+}
+
+// ── A. 拆掉 node:http/https 上会 lazy 拉 undici 的 getter ─────────────────
+const UNDICI_EXPORTS = ['WebSocket', 'CloseEvent', 'MessageEvent'];
+for (const name of ['node:http', 'node:https']) {
+  try {
+    const m = require(name);
+    for (const key of UNDICI_EXPORTS) {
+      const d = Object.getOwnPropertyDescriptor(m, key);
+      if (d && typeof d.get === 'function') {
+        Object.defineProperty(m, key, { value: undefined, writable: true, configurable: true });
+      }
+    }
+  } catch (e) {}
+}
+
+// ── B. node-fetch 接管 globalThis.fetch ──────────────────────────────────
+try {
+  const nfPath = path.join(__dirname, '..', 'node_modules', 'node-fetch', 'src', 'index.js');
+  const nf = require(nfPath);
+  const f = nf.default ?? nf;
+  try {
+    // ⚠️ 光赋值可能被 node 的 lazy getter 挡回去（实测日志说"接管成功"但 undici 仍加载）
+    Object.defineProperty(globalThis, 'fetch', {
+      value: f, writable: true, configurable: true, enumerable: false,
+    });
+  } catch (e2) {
+    globalThis.fetch = f;
+  }
+  // ⚠️ 2026-12-02：**undici 提供的全局对象也要换掉**，只换 fetch 不够。
+  //
+  // 真机证据（0.86-rebuild 第一次出包）：发消息那一刻 dsh 加载了
+  //   node:internal/deps/undici/undici → `WebAssembly is not defined` → fatal。
+  // node 24 的 `globalThis.Headers / Request / Response / FormData / Blob / File /
+  // WebSocket / EventSource` 全是**懒加载**的内置 undici getter —— 任何一处触碰都会
+  // 把内置 undici 拉起来，而 --jitless 下它必崩。dsh 的模型客户端一定会用 Headers/Response。
+  //
+  // 所以：能用 node-fetch 实现的全部换成 node-fetch（纯 JS，不碰 WASM），
+  // 没有对应实现的（WebSocket/EventSource 等）直接钉成 undefined —— dsh 的 WS 走
+  // `ws` 包（纯 JS），不依赖这些全局。
+  const pinGlobal = (k, v) => {
+    try {
+      Object.defineProperty(globalThis, k, {
+        value: v, writable: true, configurable: true, enumerable: false,
+      });
+    } catch (e) {
+      try { globalThis[k] = v; } catch (e2) {}
+    }
+  };
+  pinGlobal('fetch', f);
+  for (const k of ['Headers', 'Request', 'Response', 'FormData', 'Blob', 'File']) {
+    if (nf[k]) pinGlobal(k, nf[k]);
+  }
+  for (const k of ['WebSocket', 'EventSource', 'CloseEvent', 'MessageEvent']) {
+    // ⚠️ 2026-12-02：这里**不能**钉成 undefined —— 真机实测会立刻崩
+    //（`TriggerUncaughtException` → `Environment::Exit` → abort → App 直接没了）。
+    // 有库在初始化时检查/使用这些全局。留着不动，交给后面的 uncaughtException 兜底。
+    void k;
+  }
+  void pinGlobal;
+  const ok = String(globalThis.fetch).indexOf('node-fetch') >= 0;
+  process.stderr.write('[jitless-shim] fetch 接管=' + (ok ? 'node-fetch' : 'UNKNOWN') + '\n');
+} catch (e) {
+  process.stderr.write('[jitless-shim] node-fetch 接管失败: ' + (e && e.message) + '\n');
+}
+
+// ── E. 退出护栏（2026-12-01，真机栈定位）──────────────────────────────
+//
+// 栈：`node::Environment::Exit` → `DefaultProcessExitHandler` → `abort`
+// → 整个 App 跟着死。**嵌入模式下 node 默认的退出处理器就是 abort**
+// （node.h 明说：default handler "disposes ... and calls exit()"；我们没装自己的）。
+// 表现：DSH 的 CLI 只要退出一次（出错退出、或事件循环跑空），App 立刻闪退，
+// 界面上什么都看不到 —— 这就是「点了 Bot 一会儿 App 没了」的真身。
+//
+// 先做**止血**：拦下 process.exit 并挂一个 ref 的定时器，让事件循环永远不空。
+// 这样 CLI 的退出路径变成「日志里留一行」，App 活着，我们才看得到真正的错误。
+try {
+  const realExit = process.exit.bind(process);
+  if (process.env.DSH_OHOS_ALLOW_EXIT === '1') {
+    process.stderr.write('[exit-guard] DSH_OHOS_ALLOW_EXIT=1，不设护栏\n');
+  } else {
+    process.exit = function (code) {
+      try {
+        process.stderr.write('[exit-guard] 拦下 process.exit(' + code +
+          ')：嵌入模式下 node 退出会 abort 整个 App\n');
+        const stack = new Error('exit').stack || '';
+        process.stderr.write('[exit-guard] ' + stack.split('\n').slice(1, 6).join('\n') + '\n');
+      } catch (e) {}
+      // 故意不退出 —— 保留进程让日志能被取走。
+    };
+    // ref 的定时器：事件循环永远不空 ⇒ 不会走到 Environment::Exit。
+    const keepalive = setInterval(function () {}, 2147483647);
+    if (keepalive && typeof keepalive.unref === 'function') {
+      // 不要 unref：就是要它撑住事件循环。
+    }
+    process.stderr.write('[exit-guard] 已启用（process.exit 被拦，事件循环保活）\n');
+    // ⚠️ 2026-12-02 真机补：**未捕获异常也会走 Environment::Exit → abort**（App 直接消失）。
+    // 真机栈：TriggerUncaughtException → Environment::Exit → DefaultProcessExitHandler → abort
+    // （起因是发消息时加载 node 内置 undici 撞上 `WebAssembly is not defined`）。
+    // 这里接管掉：只记录，不退出 —— 把「App 崩」降级成「这一次调用失败，界面给错误」。
+    process.on('uncaughtException', function (err) {
+      try {
+        process.stderr.write('[exit-guard] 未捕获异常（已拦下，App 不退出）: ' +
+          ((err && err.stack) || err) + '\n');
+      } catch (e) {}
+    });
+    process.on('unhandledRejection', function (reason) {
+      try {
+        process.stderr.write('[exit-guard] 未处理的 Promise 拒绝（已拦下）: ' +
+          ((reason && reason.stack) || reason) + '\n');
+      } catch (e) {}
+    });
+    void realExit;
+  }
+} catch (e) {
+  process.stderr.write('[exit-guard] 启用失败: ' + (e && e.message) + '\n');
+}
+
+// ── D. **不做** ESM 钩子（2026-11-29 真机教训）─────────────────────────
+//
+// 曾经在这里用 `module.register()` 装一个 undici 的 ESM 解析钩子。后果是：
+// 从 CJS 的 `--require` 里注册会抛 `The resolveSync() method is not implemented`，
+// 而这个异常**连带把 node-fetch 的 require 也搞失败**（`fetch 接管失败`）→
+// fetch 退回 node 内部 undici → jitless 下 WASM 缺失 → node 直接 abort →
+// **整个 App 一起死**（进程内 node 崩 = App 崩）。
+//
+// 正确做法见下面 ensureUndiciStubPackage：直接在运行时的 `node_modules/undici`
+// 放一个替身包 —— Node 的模块解析会**优先**用它，任何 `await import("undici")`
+// （dsh-http-proxy / liveshare 就是这么写的）都不会碰到 node 内部的 WASM 实现。
+""";
     if (!shim.existsSync() || shim.readAsStringSync() != body) {
       shim.writeAsStringSync(body);
       DiagnosticsLog.add('dsh-bot', '已写鸿蒙 jitless 补丁：${shim.path}');
     }
+    // ⚠️ 2026-11-30：**不**再往运行时里写 undici 替身包。
+    // 理由：0.85 真机验证过「Bot 页能对话」的形态是**不碰** node_modules 的；
+    // 我之前写的那份替身包会盖掉运行时自带的真 undici，有把 Bot 的流式对话
+    // 弄坏的风险。要救 ACP 再另想办法（见 ensureUndiciStubPackage 的注释）。
     return shim.path;
   }
 
@@ -669,13 +899,59 @@ class BotServer {
       // 鸿蒙 W^X 策略拒绝 PROT_EXEC（native 探针实测 mmap/mprotect 都返回 EINVAL）
       // ⇒ 必须 --jitless。它连带禁用 WebAssembly，所以还要配上面的 jitlessShim
       // 把 undici 的 WASM llhttp 彻底绕开。
-      if (_hostedOnOhos()) '--jitless',
+      // ⚠️ 两个一起用：--jitless 关 JIT，--wasm-jitless 开 WASM 解释器。
+      //
+      // V8 的 flag-definitions.h 里写着：
+      //     （⚠️ 这个 implication 在本版本**不存在**——只传 wasm-jitless 不会关 JIT）
+      //     #ifdef V8_OS_TVOS
+      //     DEFINE_IMPLICATION(jitless, wasm_jitless)      // tvOS 无 JIT，正靠这个跑
+      //     #endif
+      // 也就是说：`--wasm-jitless` 同样**不分配可执行内存**（鸿蒙 W^X 不拦），
+      // 但它额外启用 **WASM 解释器**（DrumBrake）。
+      //
+      // 为什么必须这样（血泪史）：用 `--jitless` 时 WebAssembly 完全不可用，
+      // 而 node 内置的 HTTP 客户端 undici 强依赖 WASM 的 llhttp 解析器 →
+      // 任何一次 LLM 调用都 `dsh: fatal load failure: WebAssembly is not defined`
+      // → 紧接着进程 SIGABRT。表现就是「一发消息 Bot 整个挂掉」。
+      // 本机实测（v24.22.3）：`--jitless` 下 typeof WebAssembly=undefined、
+      // fetch 必失败；`--wasm-jitless` 下 WebAssembly=object、undici 请求成功。
+      // ⚠️ 2026-11-21 实测结论：这里**必须**是 --jitless。
+      //
+      // 曾试过 `--wasm-jitless`（V8 的 WASM 解释器模式，理论上不分配可执行内存）：
+      // 本机 Linux 上跑得通（WebAssembly=object、undici 请求成功），但**真机必崩**：
+      //     # Fatal error in , line 0
+      //     # Check failed: 12 == (*__errno_location())
+      // 12=ENOMEM 是 V8 期望分配可执行内存失败时的 errno，真机返回的是 EINVAL(22)
+      // —— 说明它**仍在申请可执行内存**，只是断言没料到会返回 EINVAL。
+      // 教训：本机有 JIT/mprotect 权限，任何"本机通过"都证明不了真机，必须真机验证。
+      //
+      // 因此保持 --jitless：它能起来、页面能开，但 undici(WebAssembly) 不可用
+      // → Bot 的 LLM 调用会 `dsh: fatal load failure: WebAssembly is not defined`。
+      // 根治只有两条：申请 ALLOW_WRITABLE_CODE_MEMORY 权限，或重编 V8。
+      // ⚠️ 2026-11-22：换回 `--wasm-jitless` —— 自建的 libnode（方案 B）已把
+      // V8 的 WASM 解释器（DrumBrake）编进去了：
+      //   · 必须与 --jitless 同时传（二者互不隐含，见上）
+      //   · 同时启用 WASM 解释器 → WebAssembly 可用 → undici/llhttp 正常
+      // 背景：`--jitless` 会禁掉 WebAssembly，node 内置 HTTP 客户端 undici 强依赖
+      // WASM 的 llhttp 解析器 → 任何一次 LLM 调用都 fatal → 进程 SIGABRT（Bot 一
+      // 发消息就整个挂掉）。旧 libnode 没编 DrumBrake 时 `--wasm-jitless` 是空转
+      // （真机崩在 Check failed: 12 == errno），所以当时回滚成了 --jitless。
+      // ⚠️ 2026-11-24（真机日志定位）：两个 flag **必须同时传**。
+      // V8 13.x 里 `--wasm-jitless` 只是「WASM 解释器」开关，**不隐含 --jitless**；
+      // 只传它时 v8_flags.jitless 仍为 false → CodeRange 走 kRecommitOnly →
+      // 对 256MB 调 mprotect(prot=7) → 鸿蒙 EINVAL → 直接 fatal。
+      if (_hostedOnOhos()) ...['--jitless', '--wasm-jitless'],
       // ⚠️ jitlessShim 必须排在 fsShim 之前：它要最早把 node:http 的 getter 拆掉。
       if (jitlessShim != null) ...['--require', jitlessShim],
       '--require', runtime.fsShim,
       // 执行环境 shim：Android 上没有 bash，而 DSH 的 bash 工具写死了 spawn('bash')。
       // Bot 要能干活（跑命令、写文件）就靠它。
       '--require', runtime.execShimPath,
+      // 鸿蒙：exec-shim 只会把 bash 改写成 /system/bin/sh，而鸿蒙**不允许执行任何
+      // 外部程序**（真机实测 `spawn /system/bin/sh EACCES`）。这个 shim 排在最后，
+      // 把 child_process.spawn 整个换成**同进程执行器**（node 脚本 import() 跑、
+      // 常见 shell 动词用 node:fs 实现），于是模型发起的 bash 工具能真的干活。
+      if (_hostedOnOhos()) ...['--require', runtime.ohosInprocShimPath],
       cliEntry,
       '--profile', profileName,
       // ⚠️ **--patch 必须留在 --no-open 之前**（0.77 测试包在真机上就栽在这里）：
@@ -746,8 +1022,24 @@ class BotServer {
       '${patchKinds.isEmpty ? '（一份都没有 —— 权限会回退成 ask！）' : '（${patchKinds.join(' + ')}）'}',
     );
 
+    // P0-3（2026-12-01）：**Bot 路径也要把已配厂家的 Key 注入 env**。
+    //
+    // 之前只有 ACP 路径（`dsh_runtime.dart` 的 `...apiKeys`）注入，Bot 页起
+    // `dsh web` 时一份 Key 都没给 → 设置页明明显示「已配 Key」，dsh 运行时却报
+    // `llm-deepseek: no API key for provider route "deepseek-official"`
+    // （`diagnostics.jsonl` 里那条 MISSING_CREDENTIAL 就是这么来的）。
+    // overlay 用 `apiKeyEnv` 引用变量名，所以这里给的是「变量名 → Key」整张表，
+    // 与 ACP 路径同一份实现（`ProviderKeys.envFor`），不再各写一套。
+    final keyEnv = await ProviderKeys.envFor(
+      ConfiguredModels.readConfig(runtime.filesDir),
+    );
+
     final env = <String, String>{
       ...runtime.environment,
+      // 已配 Key 的厂家（P0-3）。放在 environment 之后：以 App 当前的 Key 为准。
+      ...keyEnv,
+      // 鸿蒙进程内执行器开关（见 shims/ohos-inproc-shim.cjs）。
+      if (_hostedOnOhos()) 'DSH_OHOS_INPROC': '1',
       // Bot 团队要长期跑，别让 node 的默认堆把它顶掉。
       if (!runtime.environment.containsKey('NODE_OPTIONS'))
         'NODE_OPTIONS': '--max-old-space-size=1024',
@@ -794,6 +1086,20 @@ class BotServer {
           urlLog.deleteSync();
         } catch (_) {}
       }
+      // ⚠️ **必须清掉历史崩溃轨迹**（2026-11-21 真机踩的）。
+      //
+      // trace 文件是**追加**写的：原生每走一步 append 一行，历史崩溃记录永远留在里面。
+      // 而下面的轮询逻辑里有一句 `if (tt.contains('CRASH signal='))` —— 它会读到
+      // **上一次甚至上上次**的 CRASH，于是把这次明明成功的启动判成失败，界面弹
+      // 「Bot 服务没能起来 / node 崩溃 signal=6」，可实际上 node 正在 3xxxx 端口好
+      // 好跑着（真机实测：Dart 报失败，同时 `POST /api/bot` 返回 200 与完整 Bot 名册）。
+      // 清空后，这份 trace 里出现的 CRASH 就一定是**这一次**的。
+      final traceFile = File('${runtime.filesDir}/dsh-node-trace.log');
+      if (traceFile.existsSync()) {
+        try {
+          traceFile.deleteSync();
+        } catch (_) {}
+      }
       final started = await DshHost.startNodeArgs(
         args: args,
         env: env,
@@ -831,6 +1137,10 @@ class BotServer {
               if (outTail.length > 40) outTail.removeAt(0);
               onLog?.call(t);
               DiagnosticsLog.add('dsh-bot:node', t);
+              // 2026-12-01：node 的 stdout/stderr 都被 dup2 到同一个文件，
+              // 致命错误（abort/异常栈）就在这些行里。以前只进 DiagnosticsLog，
+              // hilog 里什么都看不到 —— 一崩就只能靠猜。现在同步进 hilog。
+              debugPrint('[bot-node] $t');
             }
           }
           final m = RegExp(r'https?://\S+').firstMatch(txt);

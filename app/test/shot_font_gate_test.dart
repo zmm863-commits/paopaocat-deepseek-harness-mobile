@@ -38,8 +38,19 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:dsh_mobile/ui/pages/media_page.dart';
 import 'package:dsh_mobile/ui/pages/library_page.dart';
 
-/// 简中（含大部分日文汉字）。系统自带。
-const String _fontSc = '/usr/share/fonts/truetype/notosc/NotoSansSC-VF.ttf';
+/// 简中（含大部分日文汉字）——**按顺序试多个候选**。
+///
+/// 为什么不是单一路径：这条路径（`fonts-noto-cjk-extra` 装出来的可变字体）
+/// 并不是每个环境都有 —— 本机就只有 `NotoSansSC-Regular.otf`。以前写死一个
+/// 路径，文件一缺 `readAsBytesSync` 直接抛异常，`setUpAll` 炸掉，
+/// 整个截图门禁一条都跑不了，而且报错长得像"测试代码坏了"。
+/// 现在：按顺序找第一个存在的；一个都没有就**只记一行警告**并继续
+/// （截图会是方块，那是环境问题，不该让门禁本身起不来）。
+const List<String> _fontScCandidates = <String>[
+  '/usr/share/fonts/truetype/notosc/NotoSansSC-VF.ttf',
+  '/root/agbuild/fonts/NotoSansSC-Regular.otf',
+  '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc',
+];
 
 /// CJK 合集（`fonts-noto-cjk` 装的）。日语假名 / 韩语谚文靠它。
 /// 缺了就退回只有简中 —— 日韩截图会出现方块，所以下面会检查它存在。
@@ -70,7 +81,18 @@ Future<void> _loadFonts() async {
     print('[shot] ⚠️ 缺少 $_fontCjk —— 日/韩截图会出现方块。'
         '装法：apt-get install -y fonts-noto-cjk');
   }
-  loader.addFont(_bytesOf(_fontSc));
+  // 简中字体按候选表找第一个存在的（见 _fontScCandidates 注释）。
+  final scPath = _fontScCandidates.firstWhere(
+    (p) => File(p).existsSync(),
+    orElse: () => '',
+  );
+  if (scPath.isEmpty) {
+    // ignore: avoid_print
+    print('[shot] ⚠️ 找不到任何简中字体（候选：$_fontScCandidates）—— '
+        '中文截图会是方块；但门禁本身照常跑（它检查的是 fontFamily 有没有设）');
+  } else {
+    loader.addFont(_bytesOf(scPath));
+  }
   await loader.load();
 }
 
