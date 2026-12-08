@@ -1,8 +1,8 @@
 {
-  "versionName": "0.86",
-  "versionCode": 1000257,
-  "size": 417014308,
-  "sha256": "d2e4395e00fd1c1142b174714ea33ad169ae7bddfa566866daef9d5f0986e83c",
-  "url": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.86/DSH-Mobile-harmony-0.86.hap",
-  "notes": "0.86 鸿蒙版：功能与安卓对齐；本版修复设置不持久化（主题/语言/字号重启后被保留）。"
+ "version": "0.86",
+ "versionCode": 1000257,
+ "size": 417014308,
+ "sha256": "d2e4395e00fd1c1142b174714ea33ad169ae7bddfa566866daef9d5f0986e83c",
+ "url": "https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.86/DSH-Mobile-harmony-0.86.hap",
+ "notes": "0.86 鸿蒙版：功能与安卓对齐；本版修复设置不持久化（主题/语言/字号重启后被保留）。"
 }
