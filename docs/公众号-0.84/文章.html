@@ -1,0 +1,65 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
+<div id="article">
+<section style="margin:0 0 26px;padding:14px 18px;border-radius:10px;background:#f5f8fd;border:1px solid #dfe7f2;"><p style="margin:0;font-family:ui-monospace,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace;font-size:13px;letter-spacing:.08em;color:#0891b2;">泡泡猫 · 0.84</p></section>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">这两天把 0.84 加的东西挨个装到真机上按了一遍。本来只想确认「能不能点开」，结果按到人声分离的时候，屏幕上蹦出一行红字：</p>
+<section style="margin:0 0 22px;border-radius:10px;overflow:hidden;background:#0f1729;"><section style="height:34px;background:#16203a;padding:0 14px;line-height:34px;border-bottom:1px solid rgba(140,175,255,.18);"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#ff5f57;margin-right:6px;"></span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#febc2e;margin-right:6px;"></span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#28c840;margin-right:6px;"></span><span style="font-family:ui-monospace,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace;font-size:11px;letter-spacing:.08em;color:#93a2c6;">SHELL</span></section><pre style="margin:0;padding:18px 20px;font-family:ui-monospace,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace;font-size:13px;line-height:1.8;color:#e8eefc;white-space:pre-wrap;word-break:break-word;">音频解码失败：library "libavdevice.so" not found: needed by main executable</pre></section>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">它根本没跑起来。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">我原以为这轮的工作在打包那一刻就结束了。实际上，我做的六个新功能里，有两个在手机上从来没跑通过。</p>
+<section style="margin:34px 0 18px;"><section style="width:38px;height:4px;background:linear-gradient(90deg,#0891b2,#7c3aed);border-radius:2px;margin-bottom:12px;"></section><h2 style="margin:0;font-size:19px;font-weight:700;color:#0c1a33;letter-spacing:.5px;">第一个坏在环境变量</h2></section>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">ffmpeg 是我自己带进安装包的。Android 不给装普通可执行文件，所以它被塞成一个叫 libffmpeg.so 的原生库，靠一个 shim 当成命令来调。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">这个做法在剪辑功能里已经跑了几个月，没出过问题。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">问题是，我这次没有照抄那条能跑的路。剪辑那边启动 ffmpeg 的时候，环境里带着一个 LD_LIBRARY_PATH，指向 App 的原生库目录。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">ffmpeg 自己要用的十几个库都在那个目录里，不指过去就找不到，后面那串「libavdevice.so not found」就是这么来的。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">我把这条路径写在了另一个文件里，以为自己写全了。其实那份环境配置是给会话进程用的，新功能走的是另一条代码路径，抄不上。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">同一个漏，也把读 PDF 弄坏了。它用包里那个 node 跑脚本，node 也依赖同目录的一堆库。只是我还没试到那一步。</p>
+<section style="margin:34px 0 18px;"><section style="width:38px;height:4px;background:linear-gradient(90deg,#0891b2,#7c3aed);border-radius:2px;margin-bottom:12px;"></section><h2 style="margin:0;font-size:19px;font-weight:700;color:#0c1a33;letter-spacing:.5px;">第二个坏在库名</h2></section>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">补上环境变量，人声分离往前走了一步，然后卡在加载推理引擎上。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">我在 Rust 里调用推理库，写的是库名 libonnxruntime.so，没写路径。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">这在电脑上能跑，因为桌面的链接器会照着环境变量去找。Android 从 5.0 开始就不这么干了，它只认绝对路径。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">这条限制我在文档里读到过，写代码的时候忘了。桌面上验证的时候，是我自己在命令行里传的完整路径，所以问题被绕过去了，一次都没暴露。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">改法是把绝对路径从 Dart 那边传进来。桌面上那条路继续用环境变量，两边共用一份代码。</p>
+<section style="margin:34px 0 18px;"><section style="width:38px;height:4px;background:linear-gradient(90deg,#0891b2,#7c3aed);border-radius:2px;margin-bottom:12px;"></section><h2 style="margin:0;font-size:19px;font-weight:700;color:#0c1a33;letter-spacing:.5px;">还有个入口，一直是错的</h2></section>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">还有个错跟新功能无关，是用户在手机上撞见的。创作台的「APP界面设计台」，点开看到的是一套电脑端的界面，界面上自己还写着一行「完整功能请在电脑浏览器中使用」。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">查提交记录，是十月二十七号那天改的。当时为了修「点生成报 404」，把电脑端那个网页插件塞进了这个手机入口。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">可这是两个不同的东西：一个要后端引擎，在桌面上跑；另一个是纯前端画布，手机上拖零件拼界面，再生成给 AI 的提示词。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">现在换回来了。产物是从历史提交里取回的，四十多个文件，三个兆。真机上试了加部件、选中、编辑、复制、删除，都能用。</p>
+<img src="配图/studio.jpg" style="width:100%;max-width:100%;display:block;border-radius:8px;margin:10px 0 8px;border:1px solid #dfe7f2;"><p style="margin:0 0 24px;font-size:13px;line-height:1.65;color:#6b7c93;text-align:center;">恢复以后：手机版的界面设计工具，加了个按钮部件</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">剩下的是新加的四样东西。</p>
+<section style="margin:34px 0 18px;"><section style="width:38px;height:4px;background:linear-gradient(90deg,#0891b2,#7c3aed);border-radius:2px;margin-bottom:12px;"></section><h2 style="margin:0;font-size:19px;font-weight:700;color:#0c1a33;letter-spacing:.5px;">两套皮肤</h2></section>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">泡泡白是暖白底配紫罗兰，泡泡夜是近黑底配淡紫。第一版做完被否了，理由是「变化不大」。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">这个批评站得住：新旧两套只差在色相环上转了个角度，圆角、间距、字号、描边、动效、标志性元素，六项完全一样。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">第二版往玻璃方向做。卡片半透明，底下透出柔光，边缘一圈渐变高光，投影从两层加到三层，动效从三百五十毫秒压到两百二。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">真模糊只在底部导航和板块面板上用，因为一张满屏的模糊层每帧都要把背后的像素重算一遍，列表滚动时会掉帧。消息气泡和普通卡片用的是假的：淡底、亮边、三层影，看着像玻璃，其实不算模糊。</p>
+<img src="配图/glass-dark.jpg" style="width:100%;max-width:100%;display:block;border-radius:8px;margin:10px 0 8px;border:1px solid #dfe7f2;"><p style="margin:0 0 24px;font-size:13px;line-height:1.65;color:#6b7c93;text-align:center;">泡泡夜：卡片是半透明的，边缘一圈渐变高光</p>
+<section style="margin:34px 0 18px;"><section style="width:38px;height:4px;background:linear-gradient(90deg,#0891b2,#7c3aed);border-radius:2px;margin-bottom:12px;"></section><h2 style="margin:0;font-size:19px;font-weight:700;color:#0c1a33;letter-spacing:.5px;">白板</h2></section>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">思维导图、流程图、自由画，一块无限画布，能导出图片和 JSON。它是一个开源 Web 应用的产物，五个兆，打进包里，用 WebView 打开，页面由本机的一个小服务提供。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">不能直接双击 HTML 是因为它用的绝对路径，本地文件协议下会指到根目录去。原产物里带了个统计脚本，删了。</p>
+<img src="配图/whiteboard.jpg" style="width:100%;max-width:100%;display:block;border-radius:8px;margin:10px 0 8px;border:1px solid #dfe7f2;"><p style="margin:0 0 24px;font-size:13px;line-height:1.65;color:#6b7c93;text-align:center;">真机上拖出来的矩形，八个控制点加一个旋转手柄</p>
+<section style="margin:34px 0 18px;"><section style="width:38px;height:4px;background:linear-gradient(90deg,#0891b2,#7c3aed);border-radius:2px;margin-bottom:12px;"></section><h2 style="margin:0;font-size:19px;font-weight:700;color:#0c1a33;letter-spacing:.5px;">读 PDF</h2></section>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">原本想接一个有 OCR、能还原表格、还带坐标的专业工具，查下来它靠 Chrome 的 PDF 引擎，而那个引擎的预编译包没有安卓版。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">Linux 的 ARM 版也试了，链的是 glibc，安卓用的是 bionic，加载不起来。自己编要拉几个 G 的依赖。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">最后用的是纯 JavaScript 的 pdf.js。文本、坐标、宽高都有，扫描件读不出来。真机上找了一份四页的招生计划表，中文全对，表格按行还原。</p>
+<section style="margin:34px 0 18px;"><section style="width:38px;height:4px;background:linear-gradient(90deg,#0891b2,#7c3aed);border-radius:2px;margin-bottom:12px;"></section><h2 style="margin:0;font-size:19px;font-weight:700;color:#0c1a33;letter-spacing:.5px;">人声分离</h2></section>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">把一首歌拆成人声和伴奏，全在手机上算。模型五十二兆，是卡拉 OK 版，选它是因为体积可控，不是效果最好。底层没额外装推理引擎，App 里因为离线配音早就带了一个。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">修完那两个错以后，三十秒的音频跑了二十七秒。</p>
+<img src="配图/stems.jpg" style="width:100%;max-width:100%;display:block;border-radius:8px;margin:10px 0 8px;border:1px solid #dfe7f2;"><p style="margin:0 0 24px;font-size:13px;line-height:1.65;color:#6b7c93;text-align:center;">三十秒音频，实际耗时二十七秒</p>
+<section style="margin:34px 0 18px;"><section style="width:38px;height:4px;background:linear-gradient(90deg,#0891b2,#7c3aed);border-radius:2px;margin-bottom:12px;"></section><h2 style="margin:0;font-size:19px;font-weight:700;color:#0c1a33;letter-spacing:.5px;">代价是安装包大了五十三兆</h2></section>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">一百二十兆变成一百七十三兆。多出来的主要是那个五十二兆的模型，剩下是白板和 pdf.js 的产物。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">这个数字我不太舒服。云端方案几十秒就出结果，还不占安装包。把人声分离搬进手机，换来的是飞行模式下也能用，代价是包体翻了个大头。值不值，得用的人自己判断。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">我原先估的是手机比桌面慢五到十倍，一首三分钟的歌要两到四分钟。实测下来是一点一倍实时。那个估算纯粹是拿桌面数据乘了个想当然的系数，没有任何依据。</p>
+<section style="margin:34px 0 18px;"><section style="width:38px;height:4px;background:linear-gradient(90deg,#0891b2,#7c3aed);border-radius:2px;margin-bottom:12px;"></section><h2 style="margin:0;font-size:19px;font-weight:700;color:#0c1a33;letter-spacing:.5px;">还有一个一直在的英文菜单</h2></section>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">验证长按的时候还发现另一件事。输入框里长按，弹出来的菜单是 Cut、Copy、Paste、Share、Select all 五个英文词。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">这五个词不是我们写的。App 自己那套翻译表管的是界面文案，长按菜单属于 Flutter 的 Material 组件，文案由它的本地化机制提供。而我从头到尾没给 App 配过这个机制，它就一直用英文默认值。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">换句话说，这不是这轮新加的 bug，是一直在的，只是没人往输入框里长按而已。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">修起来是加一个依赖、指定语言、挂三个委托。包体涨了零点一兆，比想象的小，因为那部分数据是压缩过的。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">顺手的好处是别的系统控件也跟着说中文了：对话框的确定取消、日期选择器、开关控件的语音朗读。</p>
+<section style="margin:34px 0 18px;"><section style="width:38px;height:4px;background:linear-gradient(90deg,#0891b2,#7c3aed);border-radius:2px;margin-bottom:12px;"></section><h2 style="margin:0;font-size:19px;font-weight:700;color:#0c1a33;letter-spacing:.5px;">还有两件没验</h2></section>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">消息长按菜单和发送键长按没做真机交互验证。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">长按菜单这次试出来了，复制、引用、编辑后重发都在，复制点下去内容真的进了剪贴板。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">中间我还判断错过一次，以为长按弹的是系统菜单，查了半天原来是我手指按在输入框里，那个框里有草稿文字，还有蓝色的选择手柄。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">发送键长按到现在没验成。它要的是 AI 正在生成的时候长按发送键，看是排队还是中断。这个会话的模型报 400，进不去那个状态。</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.85;color:#3d4a5e;letter-spacing:.3px;">六项里五项真机通过，一项卡在环境上。</p>
+<section style="margin:36px 0 0;padding-top:20px;border-top:1px solid #dfe7f2;"><p style="margin:0;font-size:14px;line-height:1.8;color:#6b7c93;">泡泡猫 DeepSeek Harness · 手机版</p></section>
+</div>
+
+</body></html>
