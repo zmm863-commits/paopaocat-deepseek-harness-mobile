@@ -20,7 +20,7 @@ import '../../i18n/dsh_i18n.dart';
 import '../theme/dsh_tokens.dart';
 import '../widgets/message_stream.dart';
 
-class DemoSessionPage extends StatelessWidget {
+class DemoSessionPage extends StatefulWidget {
   const DemoSessionPage({
     super.key,
     required this.demo,
@@ -33,7 +33,22 @@ class DemoSessionPage extends StatelessWidget {
   final void Function(String prompt) onUsePrompt;
 
   @override
+  State<DemoSessionPage> createState() => _DemoSessionPageState();
+}
+
+class _DemoSessionPageState extends State<DemoSessionPage> {
+  /// 消息流自己的滚动控制器（不能每次 build 新建一个）。
+  final ScrollController _controller = ScrollController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final demo = widget.demo;
     return Scaffold(
       backgroundColor: DshColors.bg,
       appBar: AppBar(
@@ -44,25 +59,34 @@ class DemoSessionPage extends StatelessWidget {
                 color: DshColors.text, fontSize: 16, fontWeight: FontWeight.w600)),
         iconTheme: IconThemeData(color: DshColors.text),
       ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(
-            DshMetrics.pagePad, 8, DshMetrics.pagePad, 24),
+      body: Column(
         children: <Widget>[
-          _Banner(demo: demo),
-          const SizedBox(height: 14),
-          // 复用真实会话流：同一套气泡/工具卡/产物卡，用户看到的就是真界面。
-          MessageStream(
-            messages: demo.messages,
-            artifacts: demo.artifacts,
-            running: false,
-            controller: ScrollController(),
-            onOpenArtifacts: () {},
-            thinkingMode: 'collapsed',
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+                DshMetrics.pagePad, 8, DshMetrics.pagePad, 0),
+            child: _Banner(demo: demo),
           ),
-          const SizedBox(height: 18),
-          _Footer(
-            onUse: () => onUsePrompt(demo.prompt),
-            prompt: demo.prompt,
+          // ⚠️ 真机踩坑（2026-12-12）：MessageStream 本身就是 **ListView.builder**，
+          // 不能塞进外层 ListView 的 children —— 无界高度会把它压成 0 高，
+          // 表现为"演示页只有顶部说明，消息一条都不显示"（widget 测试抓不到，
+          // 因为那里是直接 pump 内层组件）。这里必须用 Expanded 给它确定高度。
+          Expanded(
+            child: MessageStream(
+              messages: demo.messages,
+              artifacts: demo.artifacts,
+              running: false,
+              controller: _controller,
+              onOpenArtifacts: () {},
+              thinkingMode: 'collapsed',
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+                DshMetrics.pagePad, 8, DshMetrics.pagePad, 16),
+            child: _Footer(
+              onUse: () => widget.onUsePrompt(demo.prompt),
+              prompt: demo.prompt,
+            ),
           ),
         ],
       ),

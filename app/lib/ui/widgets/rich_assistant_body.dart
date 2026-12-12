@@ -104,26 +104,42 @@ class _TableCard extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
-        child: Table(
-          defaultVerticalAlignment: TableCellVerticalAlignment.middle,
-          border: TableBorder(
-            horizontalInside: BorderSide(color: DshColors.line, width: 0.6),
-            verticalInside: BorderSide(color: DshColors.line, width: 0.6),
+        // ⚠️ 真机踩坑（2026-12-12，0.88 出包后实测）：这里原本是裸 Table。
+        // 横向 SingleChildScrollView 给 Table 的是**无限宽**约束，而 Table 默认
+        // 列宽是 FlexColumnWidth(flex:1) —— 无限宽下按 flex 分配得到的就是
+        // **每列 0 宽**：文字全部不可见，但行高照撑（真机表现是一张
+        // 1823px 高的空白卡片）。修法两条一起：① 每列改 IntrinsicColumnWidth
+        // 让内容决定宽度；② 给 Table 一个不小于屏幕可用宽度的下限，
+        // 让列少时也能铺满、列多时靠横向滚动。
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            minWidth: MediaQuery.sizeOf(context).width - 2 * DshMetrics.pagePad,
           ),
-          children: <TableRow>[
-            TableRow(
-              decoration: BoxDecoration(color: DshColors.surfaceHigh),
-              children: <Widget>[
-                for (final h in header) cell(h, headStyle),
-              ],
+          child: Table(
+            defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+            columnWidths: <int, TableColumnWidth>{
+              for (var i = 0; i < header.length; i++)
+                i: const IntrinsicColumnWidth(),
+            },
+            border: TableBorder(
+              horizontalInside: BorderSide(color: DshColors.line, width: 0.6),
+              verticalInside: BorderSide(color: DshColors.line, width: 0.6),
             ),
-            for (final r in rows)
+            children: <TableRow>[
               TableRow(
+                decoration: BoxDecoration(color: DshColors.surfaceHigh),
                 children: <Widget>[
-                  for (final c in r) cell(c, cellStyle),
+                  for (final h in header) cell(h, headStyle),
                 ],
               ),
-          ],
+              for (final r in rows)
+                TableRow(
+                  children: <Widget>[
+                    for (final c in r) cell(c, cellStyle),
+                  ],
+                ),
+            ],
+          ),
         ),
       ),
     );

@@ -2092,7 +2092,7 @@ class MainActivity : FlutterActivity() {
      */
     private fun speak(text: String, rate: Double?): String {
         if (text.isBlank()) return "no_text"
-        fun start(engine: TextToSpeech): String {
+        fun startSpeak(engine: TextToSpeech, spoken: String, speed: Double?): String {
             val lang = engine.setLanguage(Locale.SIMPLIFIED_CHINESE)
             if (lang == TextToSpeech.LANG_MISSING_DATA ||
                 lang == TextToSpeech.LANG_NOT_SUPPORTED
@@ -2100,7 +2100,7 @@ class MainActivity : FlutterActivity() {
                 Log.w(TAG, "speak: 中文语音数据缺失 lang=$lang")
                 return "no_lang"
             }
-            engine.setSpeechRate((rate ?: 1.0).toFloat())
+            engine.setSpeechRate((speed ?: 1.0).toFloat())
             val id = "dsh-speak-" + System.currentTimeMillis()
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) { speaking = true }
@@ -2110,19 +2110,43 @@ class MainActivity : FlutterActivity() {
                 override fun onError(utteranceId: String?, errorCode: Int) { speaking = false }
             })
             // QUEUE_FLUSH：新的一条朗读顶掉上一条（用户点"朗读"就是不想听旧的）
-            val rc = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+            val rc = engine.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, id)
             return if (rc == TextToSpeech.SUCCESS) "ok" else "error:submit_failed_$rc"
         }
 
         val existing = tts
-        if (existing != null && ttsReady) return start(existing)
-        // 引擎还没初始化：这里必须同步给结果，所以先返回 no_engine 并在后台
-        // 初始化（下一次点朗读就能用）—— 比让按钮默默无反应诚实。
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) ttsReady = true
+        if (existing != null && ttsReady) return startSpeak(existing, text, rate)
+
+        // 引擎还没就绪（首次点击必然如此：TextToSpeech 的初始化是异步的）。
+        // 真机实测（2026-12-12，0.88 出包后）：第一次点「朗读」只会弹
+        // "没有可用语音引擎"，第二次才有声 —— 用户不会去点第二次。
+        // 现在把这次朗读**挂起**，引擎就绪后自动执行；Dart 侧收到
+        // "initializing" 不提示错误。初始化失败才回一条 speakFailed。
+        pendingSpeak = text to rate
+        if (tts == null) {
+            tts = TextToSpeech(this) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    ttsReady = true
+                    val engine = tts
+                    val pend = pendingSpeak
+                    pendingSpeak = null
+                    if (engine != null && pend != null) {
+                        val r = startSpeak(engine, pend.first, pend.second)
+                        if (r != "ok") {
+                            try { channel?.invokeMethod("speakFailed", r) } catch (_: Exception) {}
+                        }
+                    }
+                } else {
+                    pendingSpeak = null
+                    try { channel?.invokeMethod("speakFailed", "no_engine") } catch (_: Exception) {}
+                }
+            }
         }
-        return "no_engine"
+        return "initializing"
     }
+
+    /** 首次点击时挂起的朗读（引擎异步初始化完成后自动执行）。 */
+    private var pendingSpeak: Pair<String, Double?>? = null
 
     // ---------------------------------------------- 应用内更新（下载完之后的三件事）
 

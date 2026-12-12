@@ -905,18 +905,31 @@ class _AssistantBlockState extends State<_AssistantBlock> {
     // 去掉 Markdown 装饰再念：表格竖线、图片语法、反引号念出来都是噪音。
     final spoken = _speakableText(text);
     if (spoken.trim().isEmpty) return;
+    // 首次点击时引擎还在异步初始化：宿主会挂起这次朗读、就绪后自动念，
+    // 这里不提示错误（真机实测：否则用户只会看到"没有引擎"然后放弃）。
+    DshHost.bindSpeakFailed((reason) {
+      if (!mounted) return;
+      messenger.showSnackBar(SnackBar(
+        content: Text(_speakError(context, reason)),
+      ));
+    });
     final r = await DshHost.speak(spoken);
     if (!mounted) return;
     final msg = switch (r) {
-      'ok' => null,
-      'no_text' => context.tr('这条回复没有可朗读的文字'),
-      'no_lang' => context.tr(
-          '系统里没有中文语音数据 —— 去「设置 → 系统 → 语言与输入 → 文字转语音」装一个中文语音包'),
-      'no_engine' => context.tr('系统里没有可用的语音引擎，装一个文字转语音引擎再试'),
-      _ => context.tr('朗读没能开始（{0}）', <Object?>[r]),
+      'ok' || 'initializing' => null,
+      _ => _speakError(context, r),
     };
     if (msg != null) messenger.showSnackBar(SnackBar(content: Text(msg)));
   }
+
+  /// 朗读失败的**人话**（宿主返回值 → 用户能照做的下一步）。
+  static String _speakError(BuildContext context, String reason) => switch (reason) {
+        'no_text' => context.tr('这条回复没有可朗读的文字'),
+        'no_lang' => context.tr(
+            '系统里没有中文语音数据 —— 去「设置 → 系统 → 语言与输入 → 文字转语音」装一个中文语音包'),
+        'no_engine' => context.tr('系统里没有可用的语音引擎，装一个文字转语音引擎再试'),
+        _ => context.tr('朗读没能开始（{0}）', <Object?>[reason]),
+      };
 
   /// 把正文压成"能听懂的连续文字"：去代码块/表格竖线/图片语法/强调符号。
   static String _speakableText(String raw) {

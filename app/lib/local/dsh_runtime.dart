@@ -75,6 +75,11 @@ class DshHost {
           return null;
         // 0.88：点「会话完成」通知、App 在后台存活时，原生直接把会话 id 推过来。
         // 壳层注册 [bindOpenSession] 后路由到对应会话。
+        case 'speakFailed':
+          final reason = call.arguments as String? ?? '';
+          debugPrint('[dsh-host] 朗读初始化失败：$reason');
+          onSpeakFailed?.call(reason);
+          return null;
         case 'openSessionFromNotify':
           final id = call.arguments as String? ?? '';
           if (id.isNotEmpty) {
@@ -100,7 +105,8 @@ class DshHost {
   /// 朗读一段文字（0.88，F1）：系统 TTS 直接念，不落文件、不占额度。
   ///
   /// 返回值是**事实**不是异常（与 ttsToFile 同口径）：
-  /// `ok` / `no_text` / `no_lang`（缺中文语音包）/ `no_engine`。
+  /// `ok` / `initializing`（引擎首次初始化中，就绪后会自动念）/
+  /// `no_text` / `no_lang`（缺中文语音包）/ `no_engine`。
   static Future<String> speak(String text, {double? rate}) async {
     try {
       return await channel.invokeMethod<String>(
@@ -112,6 +118,16 @@ class DshHost {
       debugPrint('[dsh-host] speak 失败: $e');
       return 'no_engine';
     }
+  }
+
+  /// 首次朗读的引擎初始化失败（宿主 → Dart）：null 时只记日志。
+  /// 为什么要这条：首次点击返回 `initializing` 时 Dart 侧不提示错误，
+  /// 真正的失败要等引擎回调才知道 —— 不能就这么静默掉。
+  static void Function(String reason)? onSpeakFailed;
+
+  static void bindSpeakFailed(void Function(String reason) callback) {
+    onSpeakFailed = callback;
+    _installHandler();
   }
 
   /// 停止朗读（再次点朗读时也走它先停旧的）。

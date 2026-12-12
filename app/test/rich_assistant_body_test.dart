@@ -62,4 +62,36 @@ void main() {
     expect(find.byType(Image), findsNothing);
     expect(find.byType(Column), findsNothing, reason: '快路径不包任何容器');
   });
+
+  // ─────────────────────────────────────────────────────────────
+  // 真机踩坑回归（2026-12-12，0.88 出包后实测）
+  //
+  // 一行表格文本在真机上表现成一张 1823px 高的**空白卡片**：横向
+  // SingleChildScrollView 给 Table 无限宽约束 + 默认 FlexColumnWidth
+  // → 每列算出 0 宽，文字全不可见而行高照撑。widget 测试当时只验了
+  // 「有 Table」，没验「单元格宽度 > 0」，所以没抓到。
+  // 这条现在钉住"看得见"，而不只是"存在"。
+  // ─────────────────────────────────────────────────────────────
+  testWidgets('多行表格：单元格必须真的可见（真机空白卡片回归）', (tester) async {
+    const table = '''| Format | Compression | Transparency | Animation |
+|---|---|---|---|
+| PNG | Lossless | Yes (alpha) | No |
+| JPG | Lossy | No | No |
+| WebP | Both | Yes | Yes |''';
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SingleChildScrollView(
+          child: RichAssistantBody(
+              text: table, style: const TextStyle(fontSize: 13.5)),
+        ),
+      ),
+    ));
+    expect(find.byType(Table), findsOneWidget);
+    for (final label in <String>['Format', 'PNG', 'WebP']) {
+      final f = find.text(label);
+      expect(f, findsOneWidget);
+      final size = tester.getSize(f);
+      expect(size.width, greaterThan(0), reason: '$label 被压成 0 宽（真机空白卡片）');
+    }
+  });
 }
