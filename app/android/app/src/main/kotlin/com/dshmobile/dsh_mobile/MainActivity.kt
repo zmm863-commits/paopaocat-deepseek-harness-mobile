@@ -1379,11 +1379,42 @@ class MainActivity : FlutterActivity() {
      * 它能用，但既不是设备端离线、也不注册 RECOGNIZE_SPEECH 这个 Activity ——
      * 所以两条老路都不通。这是第三条路。
      */
-    private fun speechServiceUsable(): Boolean = try {
-        SpeechRecognizer.isRecognitionAvailable(this)
-    } catch (e: Throwable) {
-        Log.w(TAG, "isRecognitionAvailable failed: ${e.message}")
-        false
+    private fun speechServiceUsable(): Boolean = pickRecognitionService() != null
+
+    /**
+     * 选一个可用的语音识别服务（[SpeechRecognizer] 的显式绑定目标）。
+     *
+     * 为什么不用 `SpeechRecognizer.isRecognitionAvailable()`：
+     * 它只看系统设置项 `voice_recognition_service`，那个值可能是空的、
+     * 也可能指向一个已经不存在/被停用的组件 —— 而**服务本身能不能被枚举到**
+     * 才是可绑定的事实。这里直接枚举实现了 `android.speech.RecognitionService`
+     * 的组件（系统内置优先，排除自己的包），拿第一个能用的。
+     *
+     * 2026-12-12 实测（设备 XT2551-3）：`isRecognitionAvailable()` 时真时假
+     * （服务 destroy 后短暂为 false，于是下一次点击直掉落 `RecognizerIntent` 失败），
+     * 而 `queryIntentServices` 稳定能拿到
+     * `com.lenovo.menu_assistant/.msgreport.LeRecognitionService`。
+     */
+    private fun pickRecognitionService(): android.content.ComponentName? {
+        return try {
+            val intent = android.content.Intent(android.speech.RecognitionService.SERVICE_INTERFACE)
+            val all = packageManager.queryIntentServices(intent, 0)
+            val systemOnly = try {
+                packageManager.queryIntentServices(intent, PackageManager.MATCH_SYSTEM_ONLY)
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            // 系统内置优先，其次任意第三方；都排除自己的包（我们不是识别服务）。
+            val pick = (systemOnly + all)
+                .asSequence()
+                .mapNotNull { it.serviceInfo }
+                .filter { it.packageName != packageName }
+                .firstOrNull()
+            pick?.let { android.content.ComponentName(it.packageName, it.name) }
+        } catch (e: Throwable) {
+            Log.w(TAG, "enumerate recognition services failed: ${e.message}")
+            null
+        }
     }
 
     /** Android 12+ 且系统报告"设备端识别可用"。 */
@@ -1444,12 +1475,19 @@ class MainActivity : FlutterActivity() {
             result.success(text)
         }
 
+        // 显式绑定枚举到的那个服务（不靠系统设置项，见 pickRecognitionService 的说明）。
+        val component = pickRecognitionService()
+        if (component == null) {
+            Log.w(TAG, "no recognition service to bind, falling back to RecognizerIntent")
+            launchSpeech(result)
+            return
+        }
         try {
-            recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this, component)
+            Log.i(TAG, "bind recognition service: ${component.flattenToShortString()}")
         } catch (e: Throwable) {
-            Log.w(TAG, "createSpeechRecognizer failed: ${e.message}")
-            // 服务建不起来 → 还有 Intent 那条兜底，别在这里直接判死。
-            if (speechServiceUsable()) finish(null) else launchSpeech(result)
+            Log.w(TAG, "createSpeechRecognizer($component) failed: ${e.message}")
+            launchSpeech(result)
             return
         }
         speechRecognizer = recognizer
