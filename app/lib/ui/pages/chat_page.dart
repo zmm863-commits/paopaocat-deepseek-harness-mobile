@@ -2436,7 +2436,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final filesDir = widget.runtime.filesDir;
     if (!AsrEngine.instance.isInstalled(kParaformerZhSmall, filesDir)) {
       final ok = await _askDownloadAsrModel();
-      if (!ok || !mounted) return;
+      // ⚠️ 下载完**不自动开录**（真机实测踩到，2026-12-12）：原来这里只是 return 掉
+      // 失败分支，下载成功后函数继续往下走 → 模型刚下完就开始录音，
+      // 用户还在看进度条，一下录了 55 秒。现在下完就停，让他自己再点一次麦克风。
+      if (!mounted) return;
+      if (ok) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(context.tr('语音模型已就绪，再点一次麦克风开始说话'))));
+      }
+      return;
     }
     if (!AsrEngine.instance.ready) {
       final loaded =
@@ -2821,25 +2829,33 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           // 否则按住时输入框会跳一下，手感很差。
           SizedBox(
             height: screenH * 0.03,
-            child: _voiceHeld
+            child: (_voiceHeld || _asrRecording)
                 ? Padding(
                     padding: const EdgeInsets.only(bottom: 4),
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
+                        // 红点 + 常亮：录音中必须有**文字**告知，不能只靠按钮变色
+                        // （用户 2026-12-12 问「点击麦克风以后会不会提示正在录音」——
+                        //  原来只有图标变色，不显眼，也不知道该说话还是该停止）。
                         Container(
                           width: 7,
                           height: 7,
                           decoration: BoxDecoration(
-                            color: DshColors.accent,
+                            color: DshColors.err,
                             shape: BoxShape.circle,
                           ),
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          context.tr('正在聆听…松开结束'),
+                          _asrRecording
+                              ? context.tr('正在录音…说完再点一次麦克风')
+                              : context.tr('正在聆听…松开结束'),
                           style: TextStyle(
-                              color: DshColors.accent, fontSize: 12.5),
+                              color: _asrRecording
+                                  ? DshColors.err
+                                  : DshColors.accent,
+                              fontSize: 12.5),
                         ),
                       ],
                     ),

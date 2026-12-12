@@ -727,6 +727,8 @@ const Map<String, String> kEnTable = <String, String>{
   '需下载本地模型（系统服务对本应用不可用）': 'Local model needed (system service is unavailable to this app)',
   '需下载本地模型': 'Local model needed',
   '语音模型管理': 'Manage voice model',
+  '语音模型已就绪，再点一次麦克风开始说话': 'Voice model ready — tap the microphone again to speak',
+  '正在录音…说完再点一次麦克风': 'Recording… tap the microphone again when done',
   '语音输入': 'Voice input',
   '说点什么': 'Say something',
   '停止语音输入': 'Stop voice input',

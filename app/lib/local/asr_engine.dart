@@ -48,8 +48,11 @@ class AsrModelSpec {
   /// 下载后占用的大致字节数（界面如实显示「约 78 MB」）。
   final int bytes;
 
-  /// 文件名 → (下载地址, 期望 sha256)。
-  final Map<String, ({String url, String sha256})> files;
+  /// 文件名 → (下载地址列表, 期望 sha256)。
+  ///
+  /// **地址列表**而不是单地址：GitHub 在国内经常慢到不可用，Gitee 是国内直连。
+  /// 下载时按顺序试，第一个能给出正确 sha256 的就用 —— 用户不需要自己选源。
+  final Map<String, ({List<String> urls, String sha256})> files;
 
   String get sizeLabel => '${(bytes / 1024 / 1024).round()} MB';
 }
@@ -59,13 +62,21 @@ const AsrModelSpec kParaformerZhSmall = AsrModelSpec(
   id: 'paraformer-zh-small',
   label: '中文离线识别（Paraformer 小模型）',
   bytes: 81828675 + 75352,
-  files: <String, ({String url, String sha256})>{
+  files: <String, ({List<String> urls, String sha256})>{
     'model.int8.onnx': (
-      url: 'https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.88-assets/model.int8.onnx',
+      urls: <String>[
+        // 国内直连优先：Gitee 附件走国内 CDN。
+        'https://gitee.com/paopaocat/paopaocat-deepseek-harness-mobile/releases/download/v0.88-assets/model.int8.onnx',
+        // 兜底：GitHub 原始地址（海外/有代理的环境更快）。
+        'https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.88-assets/model.int8.onnx',
+      ],
       sha256: '3ef6c19369b912f7caf3cef8e545c5ccd1a33d9d7ec792a46668dc41c4b229ec',
     ),
     'tokens.txt': (
-      url: 'https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.88-assets/tokens.txt',
+      urls: <String>[
+        'https://gitee.com/paopaocat/paopaocat-deepseek-harness-mobile/releases/download/v0.88-assets/tokens.txt',
+        'https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/download/v0.88-assets/tokens.txt',
+      ],
       sha256: '4b2d964e18b9cf139b473003b6698fb2ed9a2a5ec55b93daa677b28f578897aa',
     ),
   },
@@ -186,33 +197,57 @@ class AsrEngine {
           } catch (_) {}
         }
 
-        final req = await client.getUrl(Uri.parse(entry.value.url));
-        final resp = await req.close();
-        if (resp.statusCode < 200 || resp.statusCode >= 300) {
-          _state = AsrModelState.failed;
-          _lastError = '下载失败 HTTP ${resp.statusCode}（$name）';
-          return false;
-        }
-        final sink = tmp.openWrite();
+        // 多源：一个地址失败（连不上 / HTTP 错 / 校验不符）就换下一个。
+        // 只把**最后一条**错误留给界面 —— 用户要的是"为什么没下成"，不是中间过程的战报。
         var got = 0;
-        await for (final chunk in resp) {
-          sink.add(chunk);
-          got += chunk.length;
-          final p = (doneBytes + got) / spec.bytes;
-          _progress = p.clamp(0.0, 1.0);
-          onProgress?.call(_progress);
-        }
-        await sink.flush();
-        await sink.close();
-
-        final actual = await _sha256Of(tmp);
-        if (actual != entry.value.sha256) {
+        var ok = false;
+        String? lastErr;
+        for (final url in entry.value.urls) {
           try {
-            tmp.deleteSync();
-          } catch (_) {}
+            if (tmp.existsSync()) {
+              try {
+                tmp.deleteSync();
+              } catch (_) {}
+            }
+            final req = await client.getUrl(Uri.parse(url));
+            final resp = await req.close();
+            if (resp.statusCode < 200 || resp.statusCode >= 300) {
+              lastErr = 'HTTP ${resp.statusCode}（${_hostOf(url)}）';
+              continue;
+            }
+            final sink = tmp.openWrite();
+            var thisGot = 0;
+            await for (final chunk in resp) {
+              sink.add(chunk);
+              thisGot += chunk.length;
+              final p = (doneBytes + thisGot) / spec.bytes;
+              _progress = p.clamp(0.0, 1.0);
+              onProgress?.call(_progress);
+            }
+            await sink.flush();
+            await sink.close();
+
+            final actual = await _sha256Of(tmp);
+            if (actual != entry.value.sha256) {
+              lastErr = '校验不通过（${_hostOf(url)}）：期望 '
+                  '${entry.value.sha256.substring(0, 12)}… 实际 ${actual.substring(0, 12)}…';
+              try {
+                tmp.deleteSync();
+              } catch (_) {}
+              continue;
+            }
+            got = thisGot;
+            ok = true;
+            debugPrint('[dsh-asr] 下载成功：$name 来自 ${_hostOf(url)}');
+            break;
+          } catch (e) {
+            lastErr = '${_hostOf(url)}：$e';
+            debugPrint('[dsh-asr] 该源失败（$url）：$e');
+          }
+        }
+        if (!ok) {
           _state = AsrModelState.failed;
-          _lastError = '校验不通过（$name）：期望 ${entry.value.sha256.substring(0, 12)}… '
-              '实际 ${actual.substring(0, 12)}…';
+          _lastError = '下载失败（$name）：${lastErr ?? '所有下载源都不可用'}';
           return false;
         }
         await tmp.rename(dest.path);
@@ -300,6 +335,12 @@ class AsrEngine {
       out[i] = bd.getInt16(dataOffset + i * channels * 2, Endian.little) / 32768.0;
     }
     return out;
+  }
+
+  /// 只取主机名用于报错 —— 完整 URL 太长，界面放不下也没必要。
+  static String _hostOf(String url) {
+    final h = Uri.tryParse(url)?.host ?? url;
+    return h.isEmpty ? url : h;
   }
 
   /// 文件 sha256（小写十六进制）。用项目已有的 `crypto`，不新增依赖。

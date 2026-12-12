@@ -54,9 +54,16 @@ void main() {
     expect(kParaformerZhSmall.files.keys,
         containsAll(<String>['model.int8.onnx', 'tokens.txt']));
     expect(kParaformerZhSmall.sizeLabel, '78 MB');
-    // 下载地址必须都是 https（明文 http 会把模型交给中间人）。
+    // 每个文件都有多个源（国内 Gitee 优先、GitHub 兜底），
+    // 且全部 https —— 明文 http 会把模型交给中间人。
     for (final f in kParaformerZhSmall.files.values) {
-      expect(Uri.parse(f.url).scheme, 'https');
+      expect(f.urls.length, greaterThanOrEqualTo(2),
+          reason: '单一源在国内经常下不动，必须至少两个源');
+      expect(f.urls.first, contains('gitee.com'),
+          reason: '第一个源应是国内直连的 Gitee');
+      for (final u in f.urls) {
+        expect(Uri.parse(u).scheme, 'https');
+      }
       expect(f.sha256.length, 64, reason: 'sha256 必须是 64 位十六进制');
     }
   });
