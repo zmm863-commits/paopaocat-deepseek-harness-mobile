@@ -71,8 +71,18 @@ void main() {
     test('预览与保存**共用同一个函数**（两套规则必然跑偏）', () {
       // 为什么读源码：这条要证明的是"用户在下载之前能看见会用什么 id"。
       // 老逻辑的坑正是"推导藏在保存里，用户看不见"。
-      final src =
-          File('lib/ui/pages/model_settings_panel.dart').readAsStringSync();
+      // ⚠️ 0.88：面板已拆成 model/*_part.dart（E2）。这条读源码的纪律测试
+      // 要把主文件与所有 part 拼起来看，否则 "预览与保存共用同一函数" 这类
+      // 跨文件事实会因为只读一个文件而漏判。
+      final src = <String>[
+        File('lib/ui/pages/model_settings_panel.dart').readAsStringSync(),
+        for (final f in (Directory('lib/ui/pages/model').listSync()
+            .whereType<File>()
+            .where((f) => f.path.endsWith('.dart'))
+            .toList()
+          ..sort((a, b) => a.path.compareTo(b.path))))
+          f.readAsStringSync(),
+      ].join('\n');
       expect(src.contains('_cIdPreview('), isTrue, reason: '对话框里没有 id 预览');
       expect(src.contains('uniqueProviderId('), isTrue,
           reason: '没有用唯一 id 推导 —— 纯中文名字又会变成 provider');

@@ -102,7 +102,20 @@ void main() {
   });
 
   test('源码纪律：文案都走 tr( 字面量、前缀先取出来（否则切外语会静默露中文）', () {
-    final src = File('lib/ui/pages/media_page.dart').readAsStringSync();
+    // ⚠️ 0.88：media_page 已按功能拆成 media/*_part.dart（E2），
+    // 这条纪律测试原本只读 media_page.dart，拆完后 `_showSlidesSheet` 不在主文件里，
+    // indexOf 返回 -1 会让 substring 直接崩。改成把主文件与所有 part 拼起来看 ——
+    // 纪律本身没变（文案走 tr、前缀先取出来、开会话走 closeThenStart）。
+    final src = <String>[
+      File('lib/ui/pages/media_page.dart').readAsStringSync(),
+      for (final f in Directory('lib/ui/pages/media')
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.dart'))
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path)))
+        f.readAsStringSync(),
+    ].join('\n');
     final sheet = src.substring(
         src.indexOf('Future<void> _showSlidesSheet()'),
         src.indexOf('/// 打开某个功能（入口 → 详情）。'));
