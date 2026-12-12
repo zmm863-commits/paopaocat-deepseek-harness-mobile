@@ -223,5 +223,36 @@ void main() {
       expect(zero.statusTone, CardStatusTone.ok, reason: '退出码 0 是成功，不能被误判');
       expect(zero.status, '已完成');
     });
+
+    testWidgets('管道命令 + stderr → 展开区补一行如实标注（0.88）', (tester) async {
+      // shell 的管道只报末命令的退出码：`ls /不存在 | wc -l` 是 0，
+      // 上游报错只在 stderr 里。卡片状态保持引擎给的 completed，
+      // 但展开区必须补一行提示，不能让用户把"掩盖了上游失败"当成真成功。
+      late CardSpec piped;
+      late CardSpec logicalOr;
+      await tester.pumpWidget(MaterialApp(
+        home: Builder(builder: (ctx) {
+          piped = toolCardSpec(
+            tool(status: 'completed', command: 'ls /nonexistent | wc -l',
+                 output: '[stderr]\nls: /nonexistent: No such file or directory'),
+            ctx,
+          );
+          logicalOr = toolCardSpec(
+            tool(status: 'completed', command: 'false || echo ok',
+                 output: '[stderr]\nsomething'),
+            ctx,
+          );
+          return const SizedBox.shrink();
+        }),
+      ));
+
+      final pipedTail = piped.expandedFields.last.value;
+      expect(pipedTail, contains('管道命令'),
+          reason: '管道 + stderr 必须给出一行如实标注');
+      // `||` 是逻辑或不是管道 —— 不许被误标
+      final orTail = logicalOr.expandedFields.last.value;
+      expect(orTail, isNot(contains('管道命令')),
+          reason: '|| 是逻辑或，不是管道，不许误标');
+    });
   });
 }

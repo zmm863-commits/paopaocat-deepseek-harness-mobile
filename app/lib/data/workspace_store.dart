@@ -268,6 +268,19 @@ class WorkspaceStore extends ChangeNotifier {
     return out;
   }
 
+  /// 按 id 找会话的工作目录（0.88：点「会话完成」通知路由用）。
+  /// 先查本次运行的 live 登记，再查磁盘索引；找不到返回 null（调用方
+  /// 会退化为不带工作区直接恢复 —— ChatPage 的 resume 路径自己兜底）。
+  String? cwdOfSession(String id) {
+    for (final s in _live) {
+      if (s.id == id) return s.cwd;
+    }
+    for (final s in _disk) {
+      if (s.id == id) return s.cwd;
+    }
+    return null;
+  }
+
   int get totalLiveSessions => _live.length;
 
   /// 磁盘上查到多少条会话（**含**空壳 —— 这个数字是"磁盘上有几条"，不是"列表显示几条"）

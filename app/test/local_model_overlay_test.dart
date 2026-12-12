@@ -336,6 +336,32 @@ void main() {
           selected: 'rotate/$poolName',
         );
 
+
+    test('★ bash-sandbox 超时覆写必须在（0.88）：种子 60s 会杀掉长任务', () async {
+      // 2026-12-12：dsh-base 种子把 bash-sandbox 的 timeoutMs 钉在 60 秒，
+      // 模型跑任何超一分钟的命令（转码/构建）都会被提前杀（对照
+      // Claude Code v2.1.346 修的同类）。overlay 必须把默认放宽到 10 分钟、
+      // 上限 25 分钟 —— 两条 overlay（完整版 + 最小版）都要写，漏一边
+      // 就是"没配模型的用户仍撞 60 秒"。
+      await runtime.writeOverlayFromConfig(
+        config: cfgWithPool('cat'),
+        activeRoute: 'rotate/cat',
+        rotatePort: 12345,
+      );
+      final full = File(runtime.overlayPath).readAsStringSync();
+      expect(full, contains('timeoutMs: 600000'),
+          reason: '默认超时应覆写为 10 分钟（种子是 60000）');
+      expect(full, contains('maxTimeoutMs: 1500000'),
+          reason: '模型主动声明更长的上限应放宽到 25 分钟');
+
+      // 最小 overlay（没有模型时那条路径）也要有同一段
+      await runtime.writeMinimalOverlay();
+      final minimal = File(runtime.overlayPath).readAsStringSync();
+      expect(minimal, contains('timeoutMs: 600000'),
+          reason: '最小 overlay 也不能漏 —— 没配模型的用户一样会跑长命令');
+      expect(minimal, contains('maxTimeoutMs: 1500000'));
+    });
+
     test('池名叫 001 时 id 必须带引号（否则 YAML 会把它当整数 1，全部模型都不能用）', () async {
       // 真机事故（2026-10-10，用户报）：池名是纯数字时，overlay 里写过
       //     - id: 001

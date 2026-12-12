@@ -9,6 +9,7 @@ import '../data/schedule_store.dart';
 import '../data/workspace_store.dart';
 import '../local/bot_server.dart';
 import '../local/diagnostics_log.dart';
+import '../data/demo_session.dart';
 import '../local/dsh_runtime.dart';
 import '../local/local_model_server.dart';
 import '../local/port_forwarder.dart';
@@ -23,6 +24,7 @@ import '../state/model_store.dart';
 import 'theme/dsh_tokens.dart';
 import 'chat_page.dart';
 import 'pages/bot_page.dart';
+import 'pages/demo_session_page.dart';
 import 'pages/expert_page.dart';
 import 'pages/library_page.dart';
 import 'pages/memory_page.dart';
@@ -287,6 +289,43 @@ class _AppShellState extends State<AppShell> {
     // 把"返回手势/返回键该不该退"接上原生通道（用户第 10 条）。
     // 原生侧在收到手势时会问这里一次（见 MainActivity.dispatchBackToDart）。
     DshHost.onSystemBack = _shouldExitOnBack;
+
+    // ── 0.88：点「会话完成」通知 → 直接路由到对应会话 ────────────────
+    // 两条路汇到同一个 [_openSessionFromNotify]：
+    //   ① App 在后台存活（onNewIntent）：原生主动推 openSessionFromNotify；
+    //   ② 冷启动（进程被杀后点通知）：Dart 起来后用 takeLaunchSession 拉一次。
+    DshHost.bindOpenSession(_openSessionFromNotify);
+    DshHost.takeLaunchSession().then((id) {
+      if (id != null && id.isNotEmpty) _openSessionFromNotify(id);
+    });
+  }
+
+  /// 从通知打开会话：查 cwd（live 登记或磁盘索引），带着工作区恢复。
+  /// 查不到 cwd 也照样打开 —— ChatPage 的 resume 路径会自己兜底；
+  /// 比起"点了通知只落到首页"，跳到会话哪怕工作区不完美也是前进。
+  /// 打开内置演示会话（0.88）。
+  void _openDemoSession() {
+    final demo = airplaneGameDemo();
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DemoSessionPage(
+          demo: demo,
+          onUsePrompt: (prompt) {
+            Navigator.of(context).pop();
+            unawaited(_openChat(initialText: prompt));
+          },
+        ),
+      ),
+    );
+  }
+
+  void _openSessionFromNotify(String sessionId) {
+    debugPrint('[dsh-nav] 通知路由 → 会话 ${sessionId.substring(0, 8)}');
+    final cwd = _ws.cwdOfSession(sessionId);
+    unawaited(_openChat(
+      resumeSessionId: sessionId,
+      workspacePath: cwd,
+    ));
   }
 
   @override
@@ -702,6 +741,7 @@ class _AppShellState extends State<AppShell> {
         models: widget.models,
         // 首页那条滚动公告读它（启动时由 main.dart 拉一次，见 local/broadcast_feed.dart）。
         appSettings: widget.appSettings,
+        onOpenDemo: _openDemoSession,
         // 下标 5 = 底部「设置」（见 DshBottomNav.items 的顺序：加了「影视」后设置右移一位）。
         // 首页在"还没有模型"时要有一个直达设置的动作 —— 用户实测反馈第 4 条：
         // 首次安装没配模型时，首页那个「开始」按钮点了没有有效引导。

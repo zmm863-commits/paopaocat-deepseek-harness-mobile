@@ -1,14 +1,17 @@
-import 'dart:async' show Timer;
+import 'dart:async' show Timer, unawaited;
 
 import 'package:flutter/material.dart';
 
 import '../../data/artifact_opener.dart';
 import '../../data/artifacts.dart';
 import '../theme/dsh_tokens.dart';
+import 'rich_assistant_body.dart';
+import 'rich_segments.dart';
 import 'common.dart';
 import 'msg_action_menu.dart';
 
 import '../../i18n/dsh_i18n.dart';
+import '../../local/dsh_runtime.dart';
 import '../cards/card_renderer.dart';
 import '../cards/card_schema.dart';
 
@@ -822,6 +825,25 @@ class _AssistantBlock extends StatefulWidget {
 class _AssistantBlockState extends State<_AssistantBlock> {
   bool _expanded = false;
 
+  /// 富元素探测缓存（0.88）：流式期间正文每 delta 都会重建本 Widget，
+  /// 探测（4KB 形状扫描）如果跟着每帧跑，一次长回复就是几百次重复解析。
+  /// 正文不变就不重算 —— assistant 正文只在流式收字时变化，探测本身
+  /// 也只在"表格/图片快写完"的那几帧才有意义。
+  String? _richProbeFor;
+  bool _richProbeResult = false;
+
+  bool _hasRichContent(String text) {
+    if (text != _richProbeFor) {
+      _richProbeFor = text;
+      _richProbeResult = hasRichContent(parseRichSegments(
+          text.length > richProbeLength
+              ? text.substring(0, richProbeLength)
+              : text,
+          cwd: widget.cwd));
+    }
+    return _richProbeResult;
+  }
+
   /// 是否处于「选择文字」模式（0.86 新增，与 [_UserBubbleState] 同一套做法：
   /// 只有进模式才把正文换成 [SelectionArea]，平时长按仍归我们的菜单）。
   bool _selecting = false;
@@ -832,6 +854,10 @@ class _AssistantBlockState extends State<_AssistantBlock> {
   /// 超过这个长度才折叠
   static const int _collapseThreshold = 220;
   static const int _collapsedLines = 8;
+
+  /// 富元素探测窗口（0.88）：长回复只探前 4KB 判断有没有表格/图片。
+  /// 表格/图片几乎都落在前几屏；4KB 内没有就按纯文本折叠。
+  static const int richProbeLength = 4096;
 
   /// 长按弹出的菜单：复制 / 选择文字 / 引用 / 重新回答（每一项都可选）。
   void _showMenu(BuildContext context, String text) {
@@ -857,6 +883,13 @@ class _AssistantBlockState extends State<_AssistantBlock> {
           label: context.tr('引用'),
           onTap: () => widget.onQuote!(text),
         ),
+      // 0.88（F1）：朗读这条回复。不需要上层回调 —— 直接用系统 TTS，
+      // 失败原因如实弹出来（缺中文语音包是最常见的，要告诉用户去哪儿装）。
+      MsgAction(
+        icon: Icons.volume_up_outlined,
+        label: context.tr('朗读'),
+        onTap: () => unawaited(_speak(text)),
+      ),
       if (widget.onRegenerate != null)
         MsgAction(
           icon: Icons.refresh,
@@ -866,12 +899,52 @@ class _AssistantBlockState extends State<_AssistantBlock> {
     ]);
   }
 
+  /// 朗读正文（0.88，F1）。再点一次先停旧的（QUEUE_FLUSH + 显式 stop）。
+  Future<void> _speak(String text) async {
+    final messenger = ScaffoldMessenger.of(context);
+    // 去掉 Markdown 装饰再念：表格竖线、图片语法、反引号念出来都是噪音。
+    final spoken = _speakableText(text);
+    if (spoken.trim().isEmpty) return;
+    final r = await DshHost.speak(spoken);
+    if (!mounted) return;
+    final msg = switch (r) {
+      'ok' => null,
+      'no_text' => context.tr('这条回复没有可朗读的文字'),
+      'no_lang' => context.tr(
+          '系统里没有中文语音数据 —— 去「设置 → 系统 → 语言与输入 → 文字转语音」装一个中文语音包'),
+      'no_engine' => context.tr('系统里没有可用的语音引擎，装一个文字转语音引擎再试'),
+      _ => context.tr('朗读没能开始（{0}）', <Object?>[r]),
+    };
+    if (msg != null) messenger.showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  /// 把正文压成"能听懂的连续文字"：去代码块/表格竖线/图片语法/强调符号。
+  static String _speakableText(String raw) {
+    var t = raw;
+    // 图片引用整行去掉（念路径没有意义）
+    t = t.replaceAll(RegExp(r'!\[[^\]]*\]\([^)]*\)'), '');
+    // 表格分隔行
+    t = t.replaceAll(RegExp(r'^\s*\|?\s*:?-{3,}.*$', multiLine: true), '');
+    // 表格竖线 → 空格（保留内容，去掉噪音）
+    t = t.replaceAll('|', ' ');
+    // 强调与行内代码标记
+    t = t.replaceAll(RegExp(r'[*_`#]+'), '');
+    // 多空白收敛
+    t = t.replaceAll(RegExp(r'[ \t]+'), ' ');
+    t = t.replaceAll(RegExp(r'\n{3,}'), '\n\n');
+    return t.trim();
+  }
+
   @override
   Widget build(BuildContext context) {
     final msg = widget.msg;
     final text = msg.text;
+    // 0.88：含表格/图片的正文不折叠（截断会把表格腰斩）。
+    // 只探前 4KB：解析器扫的是形状，长回复的富元素几乎都落在前几屏；
+    // 4KB 内没有就当纯文本走折叠 —— 探测成本与正文渲染同数量级。
+    final hasRich = !msg.failed && _hasRichContent(text);
     // 失败信息不折叠：报错被截断会让人查不出原因
-    final needCollapse = !msg.failed && text.length > _collapseThreshold;
+    final needCollapse = !msg.failed && !hasRich && text.length > _collapseThreshold;
     final canMenu = widget.onCopy != null ||
         widget.onQuote != null ||
         widget.onRegenerate != null;
@@ -932,20 +1005,35 @@ class _AssistantBlockState extends State<_AssistantBlock> {
                     ),
                   )
                 else
-                  Text(
-                    text,
-                    maxLines:
-                        (!_expanded && needCollapse) ? _collapsedLines : null,
-                    overflow: (!_expanded && needCollapse)
-                        ? TextOverflow.ellipsis
-                        : null,
-                    style: TextStyle(
-                      // 失败也用正常文字色（原来是大红字 + 等宽，看着像系统崩了）
-                      color: msg.failed ? DshColors.textDim : DshColors.text,
-                      fontSize: msg.failed ? 12.5 : 13.5,
-                      height: 1.55,
-                    ),
-                  ),
+                  // 0.88：正文支持 Markdown 表格与本地图片内联（解析器零依赖、
+                  // 认不出的内容一律按原文显示，见 rich_segments.dart）。
+                  // 失败文案刻意仍走纯 Text —— 报错原文的形状不可信，也不需要好看。
+                  msg.failed
+                      ? Text(
+                          text,
+                          maxLines: (!_expanded && needCollapse)
+                              ? _collapsedLines
+                              : null,
+                          overflow: (!_expanded && needCollapse)
+                              ? TextOverflow.ellipsis
+                              : null,
+                          style: TextStyle(
+                            color: DshColors.textDim,
+                            fontSize: 12.5,
+                            height: 1.55,
+                          ),
+                        )
+                      : RichAssistantBody(
+                          // 富内容不折叠：表格被 8 行限制压扁必坏，
+                          // 有图/表的回复宁可默认展开。
+                          text: text,
+                          style: TextStyle(
+                            color: DshColors.text,
+                            fontSize: 13.5,
+                            height: 1.55,
+                          ),
+                          cwd: widget.cwd,
+                        ),
                 if (_selecting)
                   _SelectHint(onDone: () => setState(() => _selecting = false)),
                 // 中断标注（0.87）：内容是真的，只是没写完 —— 所以标注放在
@@ -1245,8 +1333,32 @@ CardSpec toolCardSpec(ChatMsg msg, BuildContext context) {
         CardField(value: command, kind: CardFieldKind.mono),
       if (outputText != null && outputText.isNotEmpty)
         CardField(value: outputText, kind: CardFieldKind.mono),
+      // ── 管道提示（0.88，2026-12-12）────────────────────────────
+      // shell 的管道只报**末命令**的退出码：`ls /不存在 | wc -l` 退出码是 0，
+      // 上游的报错只躺在 stderr 里 —— 卡片显示「已完成」，和真实情况有偏差。
+      // （对照 Claude Code v2.1.346 同类修复：管道下失败没被标记。）
+      // 引擎行为改不了（那是打包的 DSH 本体），能做的是**如实标注**：
+      // 命令含单个 `|` 且输出里有 stderr 段 → 展开区补一行说明，不猜成败。
+      // `||` 是逻辑或不是管道，用"把 || 先剔除再数单竖线"的判据区分。
+      if (command != null &&
+          command.isNotEmpty &&
+          _looksLikePipe(command) &&
+          output != null &&
+          output.contains('[stderr]'))
+        CardField(
+          value: context.tr(
+              '管道命令：退出码取自末命令，上游报错在 stderr 段里，判断成败前先看它。'),
+          kind: CardFieldKind.mono,
+        ),
     ],
   );
+}
+
+/// 命令里是否含**管道**（单个 `|`；`||` 是逻辑或，不算）。
+/// 判据：先把 `||` 全部剔除，剩下的行里再出现 `|` 就是管道。
+bool _looksLikePipe(String command) {
+  final stripped = command.replaceAll('||', '');
+  return stripped.contains('|');
 }
 
 class ToolCallCard extends StatefulWidget {

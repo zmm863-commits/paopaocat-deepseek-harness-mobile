@@ -316,6 +316,8 @@ void main() {
         workspaceName: '默认工作区',
         models: ModelStore(),
         onOpenModelSettings: () {},
+        // 0.88：首页新增的内置演示入口（不消耗额度，纯回放）
+        onOpenDemo: () {},
       ),
     );
   });

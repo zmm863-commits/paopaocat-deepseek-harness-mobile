@@ -73,10 +73,66 @@ class DshHost {
             debugPrint('[dsh-litertlm] $msg');
           }
           return null;
+        // 0.88：点「会话完成」通知、App 在后台存活时，原生直接把会话 id 推过来。
+        // 壳层注册 [bindOpenSession] 后路由到对应会话。
+        case 'openSessionFromNotify':
+          final id = call.arguments as String? ?? '';
+          if (id.isNotEmpty) {
+            debugPrint('[dsh-host] 从通知打开会话 ${id.substring(0, 8)}');
+            onOpenSession?.call(id);
+          }
+          return null;
         default:
           return null;
       }
     });
+  }
+
+  /// 点通知要打开的会话（宿主 → Dart）。null 时点击不路由（保持旧行为）。
+  static void Function(String sessionId)? onOpenSession;
+
+  /// 注册「从通知打开会话」（0.88）。
+  static void bindOpenSession(void Function(String sessionId) callback) {
+    onOpenSession = callback;
+    _installHandler();
+  }
+
+  /// 朗读一段文字（0.88，F1）：系统 TTS 直接念，不落文件、不占额度。
+  ///
+  /// 返回值是**事实**不是异常（与 ttsToFile 同口径）：
+  /// `ok` / `no_text` / `no_lang`（缺中文语音包）/ `no_engine`。
+  static Future<String> speak(String text, {double? rate}) async {
+    try {
+      return await channel.invokeMethod<String>(
+            'speak',
+            <String, dynamic>{'text': text, if (rate != null) 'rate': rate},
+          ) ??
+          'no_engine';
+    } catch (e) {
+      debugPrint('[dsh-host] speak 失败: $e');
+      return 'no_engine';
+    }
+  }
+
+  /// 停止朗读（再次点朗读时也走它先停旧的）。
+  static Future<bool> stopSpeak() async {
+    try {
+      return await channel.invokeMethod<bool>('stopSpeak') ?? false;
+    } catch (e) {
+      debugPrint('[dsh-host] stopSpeak 失败: $e');
+      return false;
+    }
+  }
+
+  /// 冷启动时拉一次「从通知点进来」的会话 id（一次性；没有就返回 null）。
+  /// 与 [bindOpenSession] 配合：后台存活走推送，冷启动走这条拉取。
+  static Future<String?> takeLaunchSession() async {
+    try {
+      return await channel.invokeMethod<String>('takeLaunchSession');
+    } catch (e) {
+      debugPrint('[dsh-host] takeLaunchSession 失败: $e');
+      return null;
+    }
   }
 
   /// 注册解压进度回调（宿主 → Dart）。
@@ -1222,6 +1278,21 @@ class DshRuntime {
     buf.writeln('  name: "@deepseek-ai/dsh-permission-presets"');
     buf.writeln('  config:');
     buf.writeln('    defaultPreset: danger-full-access');
+// ── bash 命令时长上限（0.88，2026-12-12）────────────────────
+    // 种子（dsh-base 的 cordis.patch.yml）把 bash-sandbox 的 timeoutMs 钉在
+    // **60 秒** —— 模型在会话里跑任何超过一分钟的命令（ffmpeg 批处理、长构建、
+    // 大文件转码）都会被提前杀掉，工具卡上只留一句超时，用户完全不知道是
+    // 上限太低（对照 Claude Code v2.1.346 修的同类问题：10 分钟命令被停）。
+    // 引擎 zip 不动（那是打包的 DSH 本体）；overlay 按 id 覆盖这两个键即可。
+    // 10 分钟默认 + 25 分钟上限（maxTimeoutMs 同时封顶"模型主动声明更长"）。
+    buf.writeln();
+    buf.writeln('# bash 命令时长：种子默认 60s 会杀掉正当的长任务（转码/构建），');
+    buf.writeln('# 移动端放宽为默认 10 分钟、模型可声明至 25 分钟（引擎 schema 键名，');
+    buf.writeln('# 见 dsh-bash-local 的 LocalBashExecutor.Config；sandbox 壳直接继承）。');
+    buf.writeln('- id: ${_yamlStr('bash-sandbox')}');
+    buf.writeln('  config:');
+    buf.writeln('    timeoutMs: 600000');
+    buf.writeln('    maxTimeoutMs: 1500000');
 
     // ⚠️ **让 ds-bot 与 App 共用同一个工作区**（2026-10-19 用户报「生成的资料无法到资料库」）。
     // ds-bot 的团队工作区默认是 `<DSH_HOME>/bot/workspace`（它自己建的，见 roster.js:
@@ -1397,6 +1468,21 @@ class DshRuntime {
     buf.writeln('  name: "@deepseek-ai/dsh-permission-presets"');
     buf.writeln('  config:');
     buf.writeln('    defaultPreset: danger-full-access');
+// ── bash 命令时长上限（0.88，2026-12-12）────────────────────
+    // 种子（dsh-base 的 cordis.patch.yml）把 bash-sandbox 的 timeoutMs 钉在
+    // **60 秒** —— 模型在会话里跑任何超过一分钟的命令（ffmpeg 批处理、长构建、
+    // 大文件转码）都会被提前杀掉，工具卡上只留一句超时，用户完全不知道是
+    // 上限太低（对照 Claude Code v2.1.346 修的同类问题：10 分钟命令被停）。
+    // 引擎 zip 不动（那是打包的 DSH 本体）；overlay 按 id 覆盖这两个键即可。
+    // 10 分钟默认 + 25 分钟上限（maxTimeoutMs 同时封顶"模型主动声明更长"）。
+    buf.writeln();
+    buf.writeln('# bash 命令时长：种子默认 60s 会杀掉正当的长任务（转码/构建），');
+    buf.writeln('# 移动端放宽为默认 10 分钟、模型可声明至 25 分钟（引擎 schema 键名，');
+    buf.writeln('# 见 dsh-bash-local 的 LocalBashExecutor.Config；sandbox 壳直接继承）。');
+    buf.writeln('- id: ${_yamlStr('bash-sandbox')}');
+    buf.writeln('  config:');
+    buf.writeln('    timeoutMs: 600000');
+    buf.writeln('    maxTimeoutMs: 1500000');
 
     // ⚠️ **让 ds-bot 与 App 共用同一个工作区**（2026-10-19 用户报「生成的资料无法到资料库」）。
     // ds-bot 的团队工作区默认是 `<DSH_HOME>/bot/workspace`（它自己建的，见 roster.js:

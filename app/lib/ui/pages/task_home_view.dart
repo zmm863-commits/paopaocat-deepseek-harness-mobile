@@ -57,7 +57,11 @@ class TaskHomeView extends StatefulWidget {
     required this.models,
     required this.onOpenModelSettings,
     required this.appSettings,
+    required this.onOpenDemo,
   });
+
+  /// 打开内置演示会话（0.88：新用户「看一遍它怎么干活」）。
+  final VoidCallback onOpenDemo;
 
   /// 首页那条滚动公告读它（`AppSettings.broadcastFeed`，启动时拉一次，见 main.dart）。
   final AppSettings appSettings;
@@ -234,6 +238,7 @@ class _TaskHomeViewState extends State<TaskHomeView> {
                 onOpenModelSettings: widget.onOpenModelSettings,
                 onTapStarter: _onTapStarter,
                 settings: widget.appSettings,
+          onOpenDemo: widget.onOpenDemo,
               ),
             ),
           ),
@@ -328,6 +333,7 @@ class _ScrollBody extends StatelessWidget {
     required this.onOpenModelSettings,
     required this.onTapStarter,
     required this.settings,
+    required this.onOpenDemo,
   });
 
   /// 滚动层的可用高度（dp），由外层 LayoutBuilder 传入。
@@ -345,6 +351,9 @@ class _ScrollBody extends StatelessWidget {
   final VoidCallback onOpenWorkspace;
   final VoidCallback onOpenModelSettings;
   final void Function(BuiltinStarter starter) onTapStarter;
+
+  /// 打开内置演示会话（0.88）。
+  final VoidCallback onOpenDemo;
 
   /// 首页公告栏读它（见 [AnnounceBar]）。
   final AppSettings settings;
@@ -426,6 +435,12 @@ class _ScrollBody extends StatelessWidget {
         // ignore: prefer_const_constructors
         _BrandBlock(settings: settings),
         SizedBox(height: gaps[1]),
+        // 0.88：内置演示入口 —— 新用户不配模型也能看懂这 App 干什么。
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: DshMetrics.pagePad),
+          child: _DemoEntry(onTap: onOpenDemo),
+        ),
+        const SizedBox(height: 10),
         _TipBlock(
           visible: visible,
           onShuffle: onShuffle,
@@ -860,6 +875,57 @@ class _TipBlock extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 「看一遍它怎么干活」入口条（0.88）。
+///
+/// 设计取舍：做成一条**低重量**的行内入口，不做大卡片 —— 首页已经有一个
+/// 主 CTA（开始新会话）和 4 条内置会话，再加一张大卡就把首屏挤爆了。
+/// 只在**用户还没有模型**时额外强调（那时他什么也点不了，演示是他唯一能看的内容）。
+class _DemoEntry extends StatelessWidget {
+  const _DemoEntry({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: DshColors.surface,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: DshColors.line, width: 0.8),
+            ),
+            child: Row(
+              children: <Widget>[
+                Icon(Icons.play_circle_outline,
+                    size: 16, color: DshColors.accent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    context.tr('看一遍它怎么干活（30 秒，不消耗额度）'),
+                    style: TextStyle(
+                        color: DshColors.text,
+                        fontSize: 12.5,
+                        height: 1.4),
+                  ),
+                ),
+                Icon(Icons.chevron_right,
+                    size: 16, color: DshColors.textFaint),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

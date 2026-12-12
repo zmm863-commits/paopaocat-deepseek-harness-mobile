@@ -82,4 +82,68 @@ void main() {
     await tester.pump();
     expect(sends, 0);
   });
+
+  // ─────────────────────────────────────────────────────────────
+  // 0.88（2026-12-12）：快速连续粘贴（对照 Claude Code v2.1.340 同类修复）
+  //
+  // 那边的坑：两次快速粘贴会丢文本。本 App 的粘贴是一次 setText，
+  // 理论上"不存在"，但同 0.87 的纪律：性质必须有网钉住，否则哪天
+  // 输入框换成带自定义缓冲/防抖的实现，这个性质就悄悄没了。
+  // ─────────────────────────────────────────────────────────────
+  group('快速连续粘贴（0.88）', () {
+    testWidgets('两次背靠背粘贴：文本精确等于第二次的完整内容，全程零发送', (tester) async {
+      final c = TextEditingController();
+      var sends = 0;
+      await tester.pumpWidget(_host(c: c, onSend: () => sends++));
+
+      const first = '第一次粘贴：要一段比较长的内容\n让覆盖更接近真实场景';
+      const second = '第二次粘贴：内容更长一些\n第二行\n第三行也换行\n第四行是结尾';
+      c.text = first;
+      // 不 pump —— 模拟"背靠背"，两次粘贴之间连一帧都没过
+      c.text = second;
+      await tester.pump();
+
+      expect(c.text, second,
+          reason: '第二次粘贴必须完整生效：不残留第一次、不丢第二次的任何一段');
+      expect(sends, 0, reason: '粘贴本身永远不触发发送');
+    });
+
+    testWidgets('两次粘贴夹一帧：帧间隙不吞内容', (tester) async {
+      final c = TextEditingController();
+      var sends = 0;
+      await tester.pumpWidget(_host(c: c, onSend: () => sends++));
+
+      c.text = '第一贴';
+      await tester.pump(); // 快速操作之间恰好过一帧
+      c.text = '第二贴\n带换行';
+      await tester.pump();
+
+      expect(c.text, '第二贴\n带换行',
+          reason: '中间帧渲染不许把后一次粘贴的内容吞掉');
+      expect(sends, 0);
+    });
+
+    testWidgets('连粘两次后立刻点发送：发出的是最后粘贴的完整内容', (tester) async {
+      final c = TextEditingController();
+      String? sent;
+      int sends = 0;
+      await tester.pumpWidget(_host(
+        c: c,
+        onSend: () {
+          sends++;
+          sent = c.text;
+        },
+      ));
+
+      c.text = '要被覆盖的第一份';
+      c.text = '最终内容：一\n二\n三';
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.arrow_upward));
+      await tester.pump();
+
+      expect(sends, 1);
+      expect(sent, '最终内容：一\n二\n三',
+          reason: '发出去的必须是最后一次粘贴的全文，不是中间态');
+    });
+  });
 }

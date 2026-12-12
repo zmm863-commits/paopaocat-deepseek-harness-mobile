@@ -1,0 +1,191 @@
+// AI 回答正文的富元素渲染（0.88，2026-12-12）。
+//
+// 解析在 [parseRichSegments]（同目录 rich_segments.dart，纯函数、可单测）；
+// 这里只负责**怎么画**：
+//   - 纯文本段：与 0.87 之前的 Text 完全同款样式；
+//   - 表格段：横向可滚的 Table（窄屏列多时必须能滚，压扁比滚动糟）；
+//   - 图片段：圆角内联图，点击用 ArtifactOpener 打开（与产物卡同一条路，
+//     不另造查看器）。
+//
+// 没有富元素的正文（绝大多数回复）**渲染结果与旧 Text 逐像素等价**：
+// segments 只有一段 RichTextSegment 时直接走旧样式分支，不加任何包装。
+
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+
+import '../../data/artifact_opener.dart';
+import '../../data/artifacts.dart';
+
+import '../theme/dsh_tokens.dart';
+import 'rich_segments.dart';
+
+/// AI 正文（非「选择文字」模式时使用）。
+class RichAssistantBody extends StatelessWidget {
+  const RichAssistantBody({
+    super.key,
+    required this.text,
+    required this.style,
+    this.cwd,
+  });
+
+  final String text;
+
+  /// 正文样式（调用方传 0.87 之前那个 Text 的 style，这里逐段沿用）。
+  final TextStyle style;
+
+  /// 会话工作目录（解析图片相对路径、打开文件时用）。
+  final String? cwd;
+
+  @override
+  Widget build(BuildContext context) {
+    final segments = parseRichSegments(text, cwd: cwd);
+    // 快路径：没有富元素 → 与旧实现完全一致的 Text（不包任何容器）。
+    if (!hasRichContent(segments)) {
+      return Text(text, style: style);
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        for (var i = 0; i < segments.length; i++)
+          _segment(context, segments[i], i == 0),
+      ],
+    );
+  }
+
+  Widget _segment(BuildContext context, RichSegment s, bool first) {
+    final top = first ? 0.0 : 8.0;
+    return switch (s) {
+      RichTextSegment(:final raw) => Padding(
+          padding: EdgeInsets.only(top: top),
+          child: Text(raw, style: style),
+        ),
+      RichTableSegment(:final header, :final rows) => Padding(
+          padding: EdgeInsets.only(top: top),
+          child: _TableCard(header: header, rows: rows),
+        ),
+      RichImageSegment(:final alt, :final path) => Padding(
+          padding: EdgeInsets.only(top: top),
+          child: _InlineImage(alt: alt, path: path, cwd: cwd),
+        ),
+    };
+  }
+}
+
+/// 表格卡片：横向可滚 + 表头加粗 + 细分隔线。
+///
+/// 不做斑马纹/大圆角 —— 会话流里表格是内容的一部分，视觉重量必须
+/// 低于正文卡片本身（0.87 设计稿的纪律）。
+class _TableCard extends StatelessWidget {
+  const _TableCard({required this.header, required this.rows});
+
+  final List<String> header;
+  final List<List<String>> rows;
+
+  @override
+  Widget build(BuildContext context) {
+    final headStyle = styleOf(context)
+        .copyWith(fontWeight: FontWeight.w600, fontSize: 12);
+    final cellStyle = styleOf(context).copyWith(fontSize: 12, height: 1.4);
+
+    Widget cell(String v, TextStyle s, {EdgeInsets? pad}) => Padding(
+          padding: pad ??
+              const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          child: Text(v, style: s),
+        );
+
+    return Container(
+      // ignore: prefer_const_constructors —— DshColors 是运行时变量（换肤）
+      decoration: BoxDecoration(
+        color: DshColors.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: DshColors.line, width: 0.8),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Table(
+          defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+          border: TableBorder(
+            horizontalInside: BorderSide(color: DshColors.line, width: 0.6),
+            verticalInside: BorderSide(color: DshColors.line, width: 0.6),
+          ),
+          children: <TableRow>[
+            TableRow(
+              decoration: BoxDecoration(color: DshColors.surfaceHigh),
+              children: <Widget>[
+                for (final h in header) cell(h, headStyle),
+              ],
+            ),
+            for (final r in rows)
+              TableRow(
+                children: <Widget>[
+                  for (final c in r) cell(c, cellStyle),
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  TextStyle styleOf(BuildContext context) =>
+      Theme.of(context).textTheme.bodyMedium ?? const TextStyle();
+}
+
+/// 内联图片：圆角、限高（别让一张竖图把整屏顶飞），点击打开文件预览。
+class _InlineImage extends StatelessWidget {
+  const _InlineImage({required this.alt, required this.path, this.cwd});
+
+  final String alt;
+  final String path;
+  final String? cwd;
+
+  @override
+  Widget build(BuildContext context) {
+    final f = File(path);
+    final ext = path.contains('.')
+        ? path.substring(path.lastIndexOf('.') + 1).toLowerCase()
+        : 'png';
+    final stem = path.contains('/')
+        ? path.substring(path.lastIndexOf('/') + 1)
+        : path;
+
+    return Semantics(
+      button: true,
+      label: alt.isEmpty ? context.runtimeType.toString() : alt,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => ArtifactOpener.open(
+          context,
+          Artifact(
+            // name 不含扩展名、extension 小写不含点 —— 按 Artifact 的约定拆开。
+            name: stem.contains('.') ? stem.substring(0, stem.lastIndexOf('.')) : stem,
+            extension: ext,
+            path: path,
+          ),
+          cwd: cwd,
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(10),
+          child: Image.file(
+            f,
+            fit: BoxFit.contain,
+            width: double.infinity,
+            // 限高：横图竖图都不许把整条消息撑出屏；宽度占满即可读。
+            height: 240,
+            errorBuilder: (_, __, ___) => Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              color: DshColors.surface,
+              child: Text(
+                alt.isEmpty ? path : '$alt（图片加载失败）',
+                style: TextStyle(color: DshColors.textFaint, fontSize: 11),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
