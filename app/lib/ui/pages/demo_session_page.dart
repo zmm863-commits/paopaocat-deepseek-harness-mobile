@@ -135,7 +135,7 @@ class _Footer extends StatelessWidget {
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
             color: DshColors.surface,
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
             border: Border.all(color: DshColors.line, width: 0.8),
           ),
           child: Column(

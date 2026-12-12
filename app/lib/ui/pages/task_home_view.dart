@@ -897,13 +897,13 @@ class _DemoEntry extends StatelessWidget {
       child: Material(
         color: Colors.transparent,
         child: InkWell(
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
           onTap: onTap,
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             decoration: BoxDecoration(
               color: DshColors.surface,
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
               border: Border.all(color: DshColors.line, width: 0.8),
             ),
             child: Row(

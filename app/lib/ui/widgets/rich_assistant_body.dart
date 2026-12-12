@@ -98,7 +98,7 @@ class _TableCard extends StatelessWidget {
       // ignore: prefer_const_constructors —— DshColors 是运行时变量（换肤）
       decoration: BoxDecoration(
         color: DshColors.surface,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
         border: Border.all(color: DshColors.line, width: 0.8),
       ),
       clipBehavior: Clip.antiAlias,
@@ -155,7 +155,7 @@ class _InlineImage extends StatelessWidget {
       button: true,
       label: alt.isEmpty ? context.runtimeType.toString() : alt,
       child: InkWell(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
         onTap: () => ArtifactOpener.open(
           context,
           Artifact(
@@ -167,7 +167,7 @@ class _InlineImage extends StatelessWidget {
           cwd: cwd,
         ),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
           child: Image.file(
             f,
             fit: BoxFit.contain,

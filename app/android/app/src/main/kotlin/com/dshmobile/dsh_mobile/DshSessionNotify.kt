@@ -31,6 +31,9 @@ object DshSessionNotify {
     private const val TAG = "DshLocal"
     private const val CHANNEL_ID = "dsh_session_done"
 
+    /** 点击通知要跳到的会话 id 的 Intent extra 键（MainActivity 认同一个名字）。 */
+    const val EXTRA_SESSION_ID = "dsh_session_id"
+
     /** 每条提醒用一个独立 id，避免"后一条把前一条顶掉"。 */
     private fun idFor(tag: String): Int = 4800 + (tag.hashCode() and 0xFF)
 
@@ -44,6 +47,11 @@ object DshSessionNotify {
                 idFor(tag),
                 Intent(context, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    // 0.88（2026-12-12）：点击通知不再只落到首页 —— 带上会话 id，
+                    // MainActivity 转发给 Dart，壳层直接路由到对应会话。
+                    // tag 本来就是会话 id（Dart 侧 _notifyTurnDone 传的 sessionId）。
+                    action = "com.dshmobile.dsh_mobile.OPEN_SESSION"
+                    putExtra(EXTRA_SESSION_ID, tag)
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )

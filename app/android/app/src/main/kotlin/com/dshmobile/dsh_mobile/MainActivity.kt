@@ -168,6 +168,32 @@ class MainActivity : FlutterActivity() {
      * 模型文件要跑几分钟，期间用户完全可能去选附件 —— 共用一个槽位会互相顶掉。
      */
     private var pendingImportResult: MethodChannel.Result? = null
+
+    /// 0.88：冷启动时从通知 Intent 里取出的会话 id —— Dart 壳层就绪后
+    /// 调 takeLaunchSession 取走并清空（一次性语义）。
+    private var pendingOpenSessionId: String? = null
+
+    /// 点通知（App 在后台存活）时走这里：Dart 的 handler 已注册，直接推过去；
+    /// 推不动（引擎未就绪/异常）就退回暂存，别让点击丢失。
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        val id = extractSessionId(intent)
+        if (id == null) return
+        val pushed = try {
+            channel?.invokeMethod("openSessionFromNotify", id)
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (!pushed) pendingOpenSessionId = id
+    }
+
+    /// 只认我们自己的通知动作，不吞别的入口。
+    private fun extractSessionId(intent: android.content.Intent?): String? {
+        if (intent == null) return null
+        if (intent.action != "com.dshmobile.dsh_mobile.OPEN_SESSION") return null
+        return intent.getStringExtra(DshSessionNotify.EXTRA_SESSION_ID)
+    }
     private var pendingImportDir: String? = null
     private var pendingImportExpect: List<ImportExpect> = emptyList()
 
@@ -290,6 +316,11 @@ class MainActivity : FlutterActivity() {
         super.onCreate(savedInstanceState)
         // 手机操作桥需要 packageManager / startActivity —— 把 Activity context 给它。
         phoneAgent.attach(this)
+
+        // 0.88（2026-12-12）：点「会话完成」通知拉起 App 时，把会话 id 暂存 ——
+        // 冷启动路径里 Flutter 引擎还没跑，这里直接把 extra 记下，
+        // Dart 壳层起来后用 takeLaunchSession 主动拉取并清空。
+        pendingOpenSessionId = extractSessionId(intent)
 
         // 让系统先把**外部私有目录**创建出来（2026-10-31）。
         //
@@ -793,6 +824,12 @@ class MainActivity : FlutterActivity() {
                         val tag = call.argument<String>("tag") ?: ""
                         result.success(DshSessionNotify.notify(this, title, body, tag))
                     }
+                    // 0.88：Dart 壳层启动后拉取「从通知冷启动」的会话 id（一次性）。
+                    "takeLaunchSession" -> {
+                        val id = pendingOpenSessionId
+                        pendingOpenSessionId = null
+                        result.success(id)
+                    }
                     // ---- 系统日历：定时任务 → 系统日历事件（见 SystemCalendar.kt）----
                     // 现状：能不能写 / 有没有可写日历。
                     "calendarStatus" -> {
@@ -938,6 +975,22 @@ class MainActivity : FlutterActivity() {
                         call.argument<Double>("pitch"),
                         result
                     )
+                    // ── 0.88：朗读回复（F1）──────────────────────────────
+                    // 与 ttsToFile 的区别：那边是"合成成文件给配音用"，
+                    // 这边是"直接念给用户听"。共用同一个引擎实例与中文语言判定。
+                    "speak" -> {
+                        val text = call.argument<String>("text") ?: ""
+                        val rate = call.argument<Double>("rate")
+                        result.success(speak(text, rate))
+                    }
+                    "stopSpeak" -> {
+                        try {
+                            tts?.stop()
+                            result.success(true)
+                        } catch (_: Throwable) {
+                            result.success(false)
+                        }
+                    }
                     "shareFile" -> shareFileByPath(
                         call.argument<String>("path"),
                         call.argument<String>("subject"),
@@ -2020,6 +2073,55 @@ class MainActivity : FlutterActivity() {
                 if (engine == null) reply("no_engine") else mainHandler.post { start(engine) }
             }
         }
+    }
+
+    /** 当前是否正在朗读（stopSpeak 之后要复位）。 */
+    private var speaking = false
+
+    /**
+     * 直接朗读一段文字（0.88，F1）。
+     *
+     * 与 [ttsToFile] 共用引擎与语言判定，但**不落文件**：长回答配语音是
+     * "跑长任务时听结果"的场景（对照 Paseo 的 voice mode）。
+     *
+     * 返回值约定（与 ttsToFile 一致的"事实而非异常"风格）：
+     *   - `"ok"`       提交成功（是否念完不阻塞 UI）
+     *   - `"no_text"`  空文本
+     *   - `"no_lang"`  设备缺中文语音数据（提示用户去系统装语音包）
+     *   - `"no_engine"` 系统没有可用的 TTS 引擎
+     */
+    private fun speak(text: String, rate: Double?): String {
+        if (text.isBlank()) return "no_text"
+        fun start(engine: TextToSpeech): String {
+            val lang = engine.setLanguage(Locale.SIMPLIFIED_CHINESE)
+            if (lang == TextToSpeech.LANG_MISSING_DATA ||
+                lang == TextToSpeech.LANG_NOT_SUPPORTED
+            ) {
+                Log.w(TAG, "speak: 中文语音数据缺失 lang=$lang")
+                return "no_lang"
+            }
+            engine.setSpeechRate((rate ?: 1.0).toFloat())
+            val id = "dsh-speak-" + System.currentTimeMillis()
+            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) { speaking = true }
+                override fun onDone(utteranceId: String?) { speaking = false }
+                @Suppress("OVERRIDE_DEPRECATION")
+                override fun onError(utteranceId: String?) { speaking = false }
+                override fun onError(utteranceId: String?, errorCode: Int) { speaking = false }
+            })
+            // QUEUE_FLUSH：新的一条朗读顶掉上一条（用户点"朗读"就是不想听旧的）
+            val rc = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+            return if (rc == TextToSpeech.SUCCESS) "ok" else "error:submit_failed_$rc"
+        }
+
+        val existing = tts
+        if (existing != null && ttsReady) return start(existing)
+        // 引擎还没初始化：这里必须同步给结果，所以先返回 no_engine 并在后台
+        // 初始化（下一次点朗读就能用）—— 比让按钮默默无反应诚实。
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) ttsReady = true
+        }
+        return "no_engine"
     }
 
     // ---------------------------------------------- 应用内更新（下载完之后的三件事）
