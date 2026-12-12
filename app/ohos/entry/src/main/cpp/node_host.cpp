@@ -28,9 +28,12 @@
  */
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <pthread.h>
 #include <signal.h>
+#include <execinfo.h>
 #include <sys/mman.h>
 #include <string.h>
 #include <ucontext.h>
@@ -56,12 +59,21 @@ struct StartContext {
   std::vector<std::string> arg_storage;
   std::vector<char*> argv;
   std::string stdout_path;
+  /// 进程内 ACP 用的**双向** socket：node 侧 fd（worker 线程 dup2 到 stdin/stdout 后关掉）
+  int node_sock_fd = -1;
+  /// true = 用 socketpair 当 stdio（ACP），而不是把 stdout 落到文件（Bot 页那种）
+  bool use_socket = false;
   // env pairs 由 worker 线程 setenv（setenv 非线程安全区不高于 start 前）
   std::vector<std::pair<std::string, std::string>> env_pairs;
 };
 
 std::mutex g_mutex;
 bool g_started = false;
+/// 宿主这一端的 socket（socketpair 的另一端）。readPipe/writePipe 都走它。
+/// ⚠️ 只有 node 侧 dup2 之后它才可读可写；node 没起来之前读写都返回 0 / 空。
+int g_pipe_fd = -1;
+/// 读走的临时缓冲（读是"有多少拿多少"，不保证一次一整行 —— 分帧由 Dart 侧拼）
+char g_pipe_buf[65536];
 StartContext* g_ctx = nullptr;
 
 // 崩溃也不丢的笔迹：native 各步干完都追加写这个文件，Dart 端轮询读出来。
@@ -75,6 +87,16 @@ static void CrashSigHandler(int sig) {
   int n = snprintf(buf, sizeof(buf), "CRASH signal=%d (SIGSEGV=11 SIGABRT=6 SIGILL=4 SIGBUS=7)\n", sig);
   if (n > 0 && g_trace_fd >= 0) {
     (void)write(g_trace_fd, buf, (size_t)n);
+  }
+  // dump 一份栈进 trace：系统 tombstone 在 /data/log/faultlog（无权限读），
+  // 而这个文件在 App 私有目录里、能被 App 自己带进 hilog —— 真机排查全靠它。
+  {
+    void* frames[48];
+    int n = backtrace(frames, 48);
+    char hdr[128];
+    int m = snprintf(hdr, sizeof(hdr), "BACKTRACE signal=%d frames=%d\n", sig, n);
+    if (m > 0 && g_trace_fd >= 0) (void)write(g_trace_fd, hdr, (size_t)m);
+    if (g_trace_fd >= 0) backtrace_symbols_fd(frames, n, g_trace_fd);
   }
   // 恢复默认并重发，让系统正常出 tombstone（如果它能出的话）
   signal(sig, SIG_DFL);
@@ -154,13 +176,10 @@ void* NodeMain(void* raw) {
   TW("w0 线程启动");
   InstallCrashHandlers();
 
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_started) {
-      TW("[oh] 另一线程已启动 node 拒绝");
-      return nullptr;
-    }
-  }
+  // ⚠️ 闸门已经在 StartNode 里**请求时**就占住了（见那里的 g_started = true）：
+  // 之前是在这里才置位，而 dlopen 92MB 要一秒多 —— 这一秒里再来一个 startNode
+  // 会同时走到 node::Start，两个线程一起初始化 V8 → 进程直接死。
+  // 真机实证 2026-11-29：一次启动里出现了两组 S4/S5/w7（两次 Start）→ SIGABRT。
 
   TW("w1 dlopen 前");
   void* handle = dlopen(ctx->lib_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
@@ -188,6 +207,27 @@ void* NodeMain(void* raw) {
   TW(std::string("w4 env 写入 ") + std::to_string(ctx->env_pairs.size()) + " 项");
   TW("w4 env 已写入");
 
+  // ── 进程内 ACP 模式：把 socketpair 的一端变成 node 的 stdin/stdout ──
+  //
+  // 为什么是 socket 而不是 pipe：ACP 要**双向**（请求写 stdin、回复读 stdout），
+  // 而 pipe 是单向的；socketpair 是全双工，把同一端 dup2 到 fd0/fd1 之后：
+  //   Dart 写 → node 从 fd0 读；node 写 fd1 → Dart 从另一端读。
+  // 这样**不用改 ACP 一行代码**（它只认 fd0/fd1）。
+  if (ctx->use_socket && ctx->node_sock_fd >= 0) {
+    if (dup2(ctx->node_sock_fd, STDIN_FILENO) < 0) {
+      TW("w-s dup2 stdin 失败");
+    }
+    if (dup2(ctx->node_sock_fd, STDOUT_FILENO) < 0) {
+      TW("w-s dup2 stdout 失败");
+    }
+    if (ctx->node_sock_fd != STDIN_FILENO &&
+        ctx->node_sock_fd != STDOUT_FILENO) {
+      close(ctx->node_sock_fd);
+    }
+    ctx->node_sock_fd = -1;
+    TW("w-s stdin/stdout 已接到 socketpair");
+  }
+
   if (!ctx->stdout_path.empty()) {
     // ⚠️ 用 dup2 而不是 freopen：node 的 console.log 走 libuv → 直接写 fd 1。
     // 关键：**stderr 也必须 dup2 到同一个文件**——node 的致命错误走 stderr，
@@ -196,9 +236,11 @@ void* NodeMain(void* raw) {
     if (outfd < 0) {
       TW(std::string("w-f stdout 打开失败: ") + ctx->stdout_path);
     } else {
-      if (dup2(outfd, STDOUT_FILENO) < 0) {
+      if (!ctx->use_socket && dup2(outfd, STDOUT_FILENO) < 0) {
         TW(std::string("w-f dup2 stdout 失败: ") + ctx->stdout_path);
       }
+      // socket 模式下 stdout 已经是协议流，**不能**再接到日志文件；
+      // stderr 仍然接过去（node 的致命错误走 stderr，是唯一可查的现场）。
       if (dup2(outfd, STDERR_FILENO) < 0) {
         TW(std::string("w-f dup2 stderr 失败: ") + ctx->stdout_path);
       }
@@ -208,11 +250,7 @@ void* NodeMain(void* raw) {
   }
   TW("w5 stdout 已定向");
 
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_started = true;
-  }
-  TW("w6 闸门已置，准备 start");
+  TW("w6 闸门（请求时已占）准备好 start");
 
   int argc = static_cast<int>(ctx->argv.size());
   TW(std::string("w7 node::Start 启动 argc=") + std::to_string(argc));
@@ -376,6 +414,34 @@ napi_value StartNode(napi_env env, napi_callback_info info) {
 
   ctx->stdout_path = GetStringProp(env, argv[0], "stdoutPath");
 
+  // useSocket=true → ACP 模式（socketpair 当 stdio）。默认 false = 老的"日志落文件"。
+  {
+    napi_value flag = nullptr;
+    bool want_socket = false;
+    if (napi_get_named_property(env, argv[0], "useSocket", &flag) == napi_ok) {
+      napi_valuetype t;
+      if (napi_typeof(env, flag, &t) == napi_ok && t == napi_boolean) {
+        napi_get_value_bool(env, flag, &want_socket);
+      }
+    }
+    if (want_socket) {
+      int sv[2] = {-1, -1};
+      if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        FinishResult(env, result, false,
+                     std::string("socketpair 失败 errno=") + std::to_string(errno));
+        return result;
+      }
+      ctx->use_socket = true;
+      ctx->node_sock_fd = sv[0];
+      g_pipe_fd = sv[1];
+      // 宿主端非阻塞：ArkTS 是定时轮询 readPipe()，阻塞会把 UI 拖死。
+      int flags = fcntl(g_pipe_fd, F_GETFL, 0);
+      if (flags >= 0) fcntl(g_pipe_fd, F_SETFL, flags | O_NONBLOCK);
+      TW(std::string("[sn] S4b socketpair 已建 node_fd=") +
+         std::to_string(sv[0]) + " host_fd=" + std::to_string(sv[1]));
+    }
+  }
+
   // ⚠️ 关键：必须把 tracePath 赋给全局 g_trace_path，否则 TW() 看到空串直接 return，
   // 所有笔迹一行都不落盘（2026-10-28 追了两小时才发现丢的是这一行）。
   g_trace_path = GetStringProp(env, argv[0], "tracePath");
@@ -384,7 +450,11 @@ napi_value StartNode(napi_env env, napi_callback_info info) {
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_ctx = ctx;
+    // 立刻占住"只能起一次"的闸门：dlopen 要一秒多，期间再来的请求必须是
+    // 明确拒绝，而不是两个线程同时 node::Start（那会崩掉整个进程）。
+    g_started = true;
   }
+  TW("[sn] S4c 闸门已在请求时占住");
 
   pthread_t tid;
   pthread_attr_t attr;
@@ -395,6 +465,10 @@ napi_value StartNode(napi_env env, napi_callback_info info) {
   pthread_attr_destroy(&attr);
   TW(std::string("[sn] S5 pthread_create rc=") + std::to_string(rc));
   if (rc != 0) {
+    // 没起来就把闸门还回去，别让进程永远"半启动"
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_started = false;
+    g_ctx = nullptr;
     FinishResult(env, result, false,
                  "pthread_create 失败: " + std::to_string(rc));
     return result;
@@ -403,6 +477,94 @@ napi_value StartNode(napi_env env, napi_callback_info info) {
   // 立即返回：加载与启动在后台线程，结果走 hilog/stdout 文件
   FinishResult(env, result, true, "", static_cast<int32_t>(ctx->argv.size()));
   return result;
+}
+
+/*
+ * 进程内 ACP 的三件套：readPipe / writePipe / closePipe
+ *
+ * 语义与"文件的 read/write"一样朴素，**不做分帧**：读是"有多少拿多少"，
+ * 分帧（按 \n 切 JSON-RPC）留给 Dart 侧 —— 那边本来就有按行解析的循环。
+ *
+ * ⚠️ 这些都必须在 node 起来**之后**才有效：node 线程 dup2 之前，宿主端 socket
+ * 对面还没人读写，read 会返回 EAGAIN（= 空串），这是**正常**的，不是错误。
+ */
+napi_value ReadPipe(napi_env env, napi_callback_info info) {
+  if (g_pipe_fd < 0) {
+    napi_value empty = nullptr;
+    napi_create_string_utf8(env, "", 0, &empty);
+    return empty;
+  }
+  std::string out;
+  // 一次最多读 64KB：Dart 侧 25ms 轮询一次，够吞吐，也不会一口气吃掉内存。
+  for (;;) {
+    ssize_t n = read(g_pipe_fd, g_pipe_buf, sizeof(g_pipe_buf));
+    if (n > 0) {
+      out.append(g_pipe_buf, static_cast<size_t>(n));
+      if (n < static_cast<ssize_t>(sizeof(g_pipe_buf))) break;
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+    if (n < 0 && errno == EINTR) continue;
+    // n == 0（对端关闭）或其它错误：都当成"这轮没数据"
+    break;
+  }
+  napi_value result = nullptr;
+  napi_create_string_utf8(env, out.c_str(), out.size(), &result);
+  return result;
+}
+
+napi_value WritePipe(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1] = {nullptr};
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  int32_t written = 0;
+  if (g_pipe_fd < 0 || argc < 1) {
+    napi_value r = nullptr;
+    napi_create_int32(env, 0, &r);
+    return r;
+  }
+  size_t len = 0;
+  if (napi_get_value_string_utf8(env, argv[0], nullptr, 0, &len) != napi_ok) {
+    napi_value r = nullptr;
+    napi_create_int32(env, 0, &r);
+    return r;
+  }
+  std::string data(len, '\0');
+  size_t copied = 0;
+  napi_get_value_string_utf8(env, argv[0], data.data(), len + 1, &copied);
+  data.resize(copied);
+  size_t off = 0;
+  while (off < data.size()) {
+    ssize_t n = write(g_pipe_fd, data.data() + off, data.size() - off);
+    if (n > 0) {
+      off += static_cast<size_t>(n);
+      written += static_cast<int32_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    // EAGAIN：对端（node）还没开始读。少量数据时几乎不会发生；真发生就丢掉剩下这截，
+    // 让 Dart 侧自己看到"没写全"并重试 —— 直接阻塞会把 ArkTS 主线程挂住。
+    break;
+  }
+  napi_value r = nullptr;
+  napi_create_int32(env, written, &r);
+  return r;
+}
+
+napi_value HasPipe(napi_env env, napi_callback_info info) {
+  napi_value r = nullptr;
+  napi_get_boolean(env, g_pipe_fd >= 0, &r);
+  return r;
+}
+
+napi_value ClosePipe(napi_env env, napi_callback_info info) {
+  if (g_pipe_fd >= 0) {
+    close(g_pipe_fd);
+    g_pipe_fd = -1;
+  }
+  napi_value r = nullptr;
+  napi_get_boolean(env, true, &r);
+  return r;
 }
 
 // 自检（**仅命令行/测试场景**）：同步 dlopen —— 绝不能在 ArkTS 主线程调。
@@ -506,6 +668,10 @@ napi_value Init(napi_env env, napi_value exports) {
        nullptr},
       {"probe", nullptr, Probe, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"probeMemory", nullptr, ProbeMemory, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"readPipe", nullptr, ReadPipe, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"writePipe", nullptr, WritePipe, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"hasPipe", nullptr, HasPipe, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"closePipe", nullptr, ClosePipe, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
   return exports;

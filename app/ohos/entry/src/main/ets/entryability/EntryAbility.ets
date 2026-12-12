@@ -4,6 +4,7 @@ import { GeneratedPluginRegistrant } from '../plugins/GeneratedPluginRegistrant'
 import { NodeHost } from '../common/NodeHost';
 import { DshNative } from '../common/DshNative';
 import { SharedPrefs } from '../common/SharedPrefs';
+import { SecureStorage } from '../common/SecureStorage';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { window } from '@kit.ArkUI';
@@ -30,6 +31,8 @@ export default class EntryAbility extends FlutterAbility {
       this.dshNative = new DshNative(this.context as common.UIAbilityContext, messenger);
       // shared_preferences 的原生存储层：解决设置不持久（每次启动都是全新状态）
       const prefs = new SharedPrefs(this.context as common.UIAbilityContext, messenger);
+
+      const secStore = new SecureStorage(this.context as common.UIAbilityContext, messenger);
       hilog.info(DOMAIN, TAG, 'dsh/native 已注册');
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'dsh/native 注册失败: %{public}s', JSON.stringify(e));

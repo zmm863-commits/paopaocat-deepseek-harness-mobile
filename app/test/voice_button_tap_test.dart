@@ -8,7 +8,7 @@
 //   2. **点一下会回调**（开始识别）；
 //   3. 识别中再点一下也会回调（停止），且语义标签跟着变。
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:dsh_mobile/ui/widgets/input_bar.dart';

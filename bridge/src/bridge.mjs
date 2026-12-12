@@ -147,6 +147,35 @@ async function cmdServe() {
   process.on('SIGTERM', shutdown);
 }
 
+/**
+ * 把配对 URI 打成终端二维码（2026-12-12）。
+ *
+ * 为什么值得加：原来电脑上只打印一行 `dsh-mobile://pair?...` ——
+ * 用户要么手抄一长串，要么复制到微信再传给自己。手机用系统相机扫一下
+ * 屏幕就能直接唤起 App 填好，这是配对唯一顺手的做法。
+ *
+ * 用 qrcode-terminal（纯 JS、无原生依赖、约 20 KB）而不是自己写 QR 编码：
+ * 编码写错就是"扫不出来"，而扫不出来的排查成本远高于一个依赖。
+ * 包不在时**静默降级**为原来的文本输出，不让配对功能因为少一个可选依赖而失败。
+ */
+function printPairQr(uri) {
+  let qt;
+  try {
+    qt = require('qrcode-terminal');
+  } catch (_) {
+    return false;
+  }
+  try {
+    qt.generate(uri, { small: true }, (qr) => {
+      console.log('用手机相机扫下面这个码（微信「扫一扫」也行）：\n');
+      console.log(qr);
+    });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function cmdPair() {
   const config = loadConfig();
   const res = await adminGet(config, '/pair');
@@ -168,8 +197,14 @@ async function cmdPair() {
   console.log('------------------------------------------');
   console.log('或粘贴下面这行 URI 一键填入：');
   const fpParam = fingerprint ? `&fp=${encodeURIComponent(fingerprint)}` : '';
-  console.log(`  dsh-mobile://pair?host=${host}&port=${port}&code=${code}&protocol=${protocol}${fpParam}&v=1`);
+  const pairUri = `dsh-mobile://pair?host=${host}&port=${port}&code=${code}&protocol=${protocol}${fpParam}&v=1`;
+  console.log(`  ${pairUri}`);
   console.log('==========================================\n');
+  // 扫码直连：手机相机扫 → 系统唤起 App → 参数自动填好。
+  // 包里没有 qrcode-terminal 时只是不打码，文本 URI 照旧可用。
+  if (!printPairQr(pairUri)) {
+    console.log('（未安装 qrcode-terminal，跳过二维码；上面的 URI 仍可粘贴使用）\n');
+  }
 }
 
 async function cmdHealth() {

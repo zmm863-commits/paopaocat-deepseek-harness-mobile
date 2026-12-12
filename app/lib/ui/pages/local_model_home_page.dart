@@ -11,7 +11,7 @@
 /// 不再两处各放一份（以前用户要点进设置才找得到）。
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../i18n/dsh_i18n.dart';
 import '../../local/dsh_runtime.dart';

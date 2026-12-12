@@ -7,7 +7,7 @@ library;
 
 import 'package:dsh_mobile/ui/theme/dsh_tokens.dart';
 import 'package:dsh_mobile/ui/widgets/common.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

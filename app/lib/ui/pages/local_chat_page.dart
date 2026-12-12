@@ -19,7 +19,7 @@ library;
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../i18n/dsh_i18n.dart';
 import '../../local/dsh_runtime.dart';

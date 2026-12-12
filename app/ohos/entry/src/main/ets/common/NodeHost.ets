@@ -25,6 +25,8 @@ interface NodeStartOptions {
   stdoutPath?: string;
   /** 崩溃笔迹（native 各步追加写，Dart 端轮询读） */
   tracePath?: string;
+  /** true = socketpair 当 stdin/stdout（进程内 ACP 用；false = 老路径 stdout 落文件） */
+  useSocket?: boolean;
 }
 
 /** 暴露给 UI 的路径集合 */
@@ -243,7 +245,7 @@ export class NodeHost {
    * 返回后 Dart 轮询 stdoutPath 抓就绪行。
    */
   async startCustom(args: string[], extraEnv: Record<string, string>,
-    stdoutPath: string, tracePath: string): Promise<StartResult> {
+    stdoutPath: string, tracePath: string, useSocket: boolean = false): Promise<StartResult> {
     const steps: string[] = [];
     hilog.info(0x0001, 'NodeHost', 'startCustom 进入，args=%{public}d 项，stdout=%{public}s', args.length, stdoutPath);
     if (this.started) {
@@ -279,6 +281,7 @@ export class NodeHost {
       env: env,
       stdoutPath: stdoutPath,
       tracePath: tracePath,
+      useSocket: useSocket,
     };
     hilog.info(0x0001, 'NodeHost', '调用 native startNode…（libPath=%{public}s trace=%{public}s）', opts.libPath, opts.tracePath ?? '');
     try {
@@ -291,6 +294,51 @@ export class NodeHost {
       return { ok: r.ok, error: r.error, argc: r.argc, steps };
     } catch (e) {
       return { ok: false, error: `startCustom 抛异常: ${e}`, steps };
+    }
+  }
+
+  // ── 进程内 ACP 的传输层（0.86）────────────────────────────────
+  //
+  // 为什么要有这一组：鸿蒙没有 execve，node 只能在**本进程里**跑（libnode.so +
+  // node::Start）。而 ACP 靠的是 stdin/stdout 上的 JSON-RPC —— 进程内没有"管道"
+  // 可给 Dart 读，所以 native 侧建了一对 socketpair 并把一端 dup2 成 node 的
+  // fd0/fd1；这里就是宿主那一端的读/写口子，Dart 用 25ms 定时器轮询。
+
+  /** 有没有可用的管道（node 起来之前是 false） */
+  hasPipe(): boolean {
+    try {
+      return nodehost.hasPipe() as boolean;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** 读一段（不保证一整行；分帧由 Dart 侧拼）。没数据返回空串。 */
+  readPipe(): string {
+    try {
+      return nodehost.readPipe() as string;
+    } catch (e) {
+      hilog.error(0x0001, 'NodeHost', 'readPipe 抛异常: %{public}s', `${e}`);
+      return '';
+    }
+  }
+
+  /** 写一段（JSON-RPC 一行 + \n 由调用方拼好）。返回实际写入字节数。 */
+  writePipe(data: string): number {
+    try {
+      return nodehost.writePipe(data) as number;
+    } catch (e) {
+      hilog.error(0x0001, 'NodeHost', 'writePipe 抛异常: %{public}s', `${e}`);
+      return 0;
+    }
+  }
+
+  /** 关掉宿主这一端（ACP 会话彻底结束时） */
+  closePipe(): void {
+    try {
+      nodehost.closePipe();
+    } catch (e) {
+      // 忽略
     }
   }
 

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
@@ -11,7 +11,10 @@ import '../i18n/dsh_i18n.dart';
 /// 同时负责 wss 设置：桥启用 TLS 时，App 必须拿到**证书指纹**才能连接
 /// —— 我们不盲目信任自签证书。
 class PairPage extends StatefulWidget {
-  const PairPage({super.key});
+  const PairPage({super.key, this.initialUri});
+
+  /// 扫码/深链带进来的配对 URI（0.88，C2）。非空时进页面就自动填好。
+  final String? initialUri;
 
   @override
   State<PairPage> createState() => _PairPageState();
@@ -24,7 +27,26 @@ class _PairPageState extends State<PairPage> {
   late final _nameController = TextEditingController(text: context.tr('我的手机'));
   final _fingerprintController = TextEditingController();
 
+  /// 公网/中继地址（0.88，C1）：填了就走公网模式，不再 pin 指纹。
+  final _relayController = TextEditingController();
+
   bool _useTls = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final uri = widget.initialUri;
+    if (uri != null && uri.isNotEmpty) {
+      // 首帧之后再填：_applyUri 会 showSnackBar，需要 Scaffold 已在树上。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _applyUri(uri);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(context.tr('已从扫码结果填好，确认无误后点连接'))),
+        );
+      });
+    }
+  }
 
   @override
   void dispose() {
@@ -33,6 +55,7 @@ class _PairPageState extends State<PairPage> {
     _codeController.dispose();
     _nameController.dispose();
     _fingerprintController.dispose();
+    _relayController.dispose();
     super.dispose();
   }
 
@@ -63,6 +86,14 @@ class _PairPageState extends State<PairPage> {
       if (portMatch != null) _portController.text = portMatch.group(1)!;
       _codeController.text = codeMatch.group(1)!;
       _useTls = (protoMatch?.group(1)?.toLowerCase() ?? 'ws') == 'wss';
+      final relayMatch = RegExp(r'relay=([^&\s]+)').firstMatch(text);
+      if (relayMatch != null) {
+        try {
+          _relayController.text = Uri.decodeComponent(relayMatch.group(1)!);
+        } catch (_) {
+          _relayController.text = relayMatch.group(1)!;
+        }
+      }
       if (fpMatch != null) {
         try {
           _fingerprintController.text = Uri.decodeComponent(fpMatch.group(1)!);
@@ -81,7 +112,11 @@ class _PairPageState extends State<PairPage> {
           .showSnackBar(SnackBar(content: Text(context.tr('端口必须是数字'))));
       return;
     }
-    if (_useTls && _fingerprintController.text.trim().isEmpty) {
+    final relay = _relayController.text.trim();
+    final isRelay = relay.isNotEmpty;
+    // 公网模式下不要求指纹：入口是合法 CA 证书（会轮换），pin 它反而连不上；
+    // 设备身份由配对码 + device token 保证（见 BridgeClient.relayUrl 的说明）。
+    if (!isRelay && _useTls && _fingerprintController.text.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(context.tr('启用 TLS 时必须填证书指纹（电脑端启动桥时会打印）'))),
       );
@@ -94,7 +129,9 @@ class _PairPageState extends State<PairPage> {
           code: _codeController.text.trim(),
           deviceName: _nameController.text.trim(),
           useTls: _useTls,
-          fingerprint: _useTls ? _fingerprintController.text.trim() : null,
+          fingerprint:
+              (!isRelay && _useTls) ? _fingerprintController.text.trim() : null,
+          relayUrl: isRelay ? relay : null,
         );
   }
 
@@ -158,16 +195,34 @@ class _PairPageState extends State<PairPage> {
                 labelText: context.tr('这台设备的名字'),
                 border: const OutlineInputBorder()),
           ),
+          const SizedBox(height: 16),
+          // 公网/中继（0.88，C1）：手机不在同一个 Wi-Fi 也能连回家里的电脑。
+          // 需要电脑那边先把桥暴露到公网（Cloudflare Tunnel / frp + 自己的域名）。
+          TextField(
+            controller: _relayController,
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            decoration: InputDecoration(
+              labelText: context.tr('公网 / 中继地址（可选）'),
+              hintText: 'wss://你的域名',
+              helperText: context.tr(
+                  '填了就忽略上面的地址与端口，直接连这个公网入口；此时不需要证书指纹'),
+              helperMaxLines: 2,
+              border: const OutlineInputBorder(),
+            ),
+            onChanged: (_) => setState(() {}),
+          ),
           const SizedBox(height: 8),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             value: _useTls,
-            onChanged: busy ? null : (v) => setState(() => _useTls = v),
+            onChanged: (busy || _relayController.text.trim().isNotEmpty)
+                ? null
+                : (v) => setState(() => _useTls = v),
             title: Text(context.tr('使用 TLS（wss）')),
             subtitle: Text(context.tr('桥启用证书时必须打开；需要填证书指纹'),
                 style: const TextStyle(fontSize: 12)),
           ),
-          if (_useTls) ...[
+          if (_useTls && _relayController.text.trim().isEmpty) ...[
             const SizedBox(height: 8),
             TextField(
               controller: _fingerprintController,

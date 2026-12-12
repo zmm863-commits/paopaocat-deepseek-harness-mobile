@@ -15,7 +15,7 @@
 ///   * [DshTileRow]        —— 一行入口（图标 + 标题 + 说明 + 箭头）
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../theme/dsh_motion.dart';
 import '../theme/dsh_tokens.dart';

@@ -75,6 +75,13 @@ class DshHost {
           return null;
         // 0.88：点「会话完成」通知、App 在后台存活时，原生直接把会话 id 推过来。
         // 壳层注册 [bindOpenSession] 后路由到对应会话。
+        case 'pairUri':
+          final uri = call.arguments as String? ?? '';
+          if (uri.isNotEmpty) {
+            debugPrint('[dsh-host] 扫码配对：${uri.length} 字符');
+            onPairUri?.call(uri);
+          }
+          return null;
         case 'speakFailed':
           final reason = call.arguments as String? ?? '';
           debugPrint('[dsh-host] 朗读初始化失败：$reason');
@@ -99,6 +106,24 @@ class DshHost {
   /// 注册「从通知打开会话」（0.88）。
   static void bindOpenSession(void Function(String sessionId) callback) {
     onOpenSession = callback;
+    _installHandler();
+  }
+
+  /// 扫码配对（0.88，C2）：扫到的 `dsh-mobile://pair?...` URI（冷启动拉取一次）。
+  static Future<String?> takePairUri() async {
+    try {
+      return await channel.invokeMethod<String>('takePairUri');
+    } catch (e) {
+      debugPrint('[dsh-host] takePairUri 失败: $e');
+      return null;
+    }
+  }
+
+  /// App 在前台/后台时扫到配对码（宿主 → Dart）。
+  static void Function(String uri)? onPairUri;
+
+  static void bindPairUri(void Function(String uri) callback) {
+    onPairUri = callback;
     _installHandler();
   }
 

@@ -13,7 +13,7 @@
 // 为什么不做成"自动播放动画"：打字机效果看着热闹，但用户在真机上
 // 想停下来细看某一屏时会被强制推进；静态回放 + 可滚动，节奏由用户控。
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../data/demo_session.dart';
 import '../../i18n/dsh_i18n.dart';

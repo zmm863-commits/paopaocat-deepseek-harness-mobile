@@ -35,7 +35,7 @@ import 'package:dsh_mobile/data/artifacts.dart';
 import 'package:dsh_mobile/data/library_store.dart';
 import 'package:dsh_mobile/local/dsh_runtime.dart';
 import 'package:dsh_mobile/ui/pages/library_page.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 

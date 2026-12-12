@@ -31,7 +31,7 @@ import 'package:dsh_mobile/local/dsh_runtime.dart';
 import 'package:dsh_mobile/state/app_settings.dart';
 import 'package:dsh_mobile/ui/pages/settings_tab.dart';
 import 'package:dsh_mobile/ui/theme/dsh_tokens.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';

@@ -82,6 +82,7 @@ class BridgeState extends ChangeNotifier {
         port: s.port,
         useTls: s.useTls,
         fingerprint: s.fingerprint,
+        relayUrl: s.relayUrl,
         onLog: _log,
       );
       await client.connect();
@@ -102,6 +103,7 @@ class BridgeState extends ChangeNotifier {
     required String deviceName,
     bool useTls = false,
     String? fingerprint,
+    String? relayUrl,
   }) async {
     conn = ConnState.connecting;
     errorMessage = null;
@@ -113,6 +115,7 @@ class BridgeState extends ChangeNotifier {
         port: port,
         useTls: useTls,
         fingerprint: fingerprint,
+        relayUrl: relayUrl,
         onLog: _log,
       );
       await client.connect();
@@ -125,6 +128,7 @@ class BridgeState extends ChangeNotifier {
         port: port,
         useTls: useTls,
         fingerprint: fingerprint,
+        relayUrl: relayUrl,
       );
       await store.saveDevice(
         deviceId: res['deviceId'] as String,

@@ -202,6 +202,16 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
+            <!-- 扫码配对（0.88，C2）：电脑上 `pair-phone.cmd` 打印的二维码里是
+                 `dsh-mobile://pair?...`，手机相机/微信扫到后由系统直接唤起本页，
+                 参数自动填好 —— 不用再手抄一长串地址与配对码。
+                 BROWSABLE 不能少：少了它其它应用（相机、浏览器、微信）就唤不起来。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="dsh-mobile" android:host="pair"/>
+            </intent-filter>
         </activity>
         <!-- 定时任务保活服务：常驻通知 + 前台服务 -->
         <service

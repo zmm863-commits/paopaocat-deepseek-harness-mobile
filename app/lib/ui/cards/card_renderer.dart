@@ -17,7 +17,7 @@
 /// 这是有意的：同一份数据只有一种画法，才谈得上"协议化"。
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../theme/dsh_tokens.dart';
 import 'card_schema.dart';

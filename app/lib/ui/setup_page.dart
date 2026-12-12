@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../local/apk_downloader.dart' show ApkDownloadProgress, ApkDownloadCancelToken;
 import '../local/dsh_runtime.dart';

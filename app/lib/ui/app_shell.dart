@@ -1,7 +1,9 @@
 import 'dart:async';
+
+import 'package:provider/provider.dart';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../data/configured_models.dart';
@@ -11,6 +13,8 @@ import '../local/bot_server.dart';
 import '../local/diagnostics_log.dart';
 import '../data/demo_session.dart';
 import '../local/dsh_runtime.dart';
+import '../state/bridge_state.dart';
+import '../storage/credentials_store.dart';
 import '../local/local_model_server.dart';
 import '../local/port_forwarder.dart';
 import '../local/rotation_proxy.dart';
@@ -24,6 +28,7 @@ import '../state/model_store.dart';
 import 'theme/dsh_tokens.dart';
 import 'chat_page.dart';
 import 'pages/bot_page.dart';
+import 'pair_page.dart';
 import 'pages/demo_session_page.dart';
 import 'pages/expert_page.dart';
 import 'pages/library_page.dart';
@@ -295,6 +300,11 @@ class _AppShellState extends State<AppShell> {
     //   ① App 在后台存活（onNewIntent）：原生主动推 openSessionFromNotify；
     //   ② 冷启动（进程被杀后点通知）：Dart 起来后用 takeLaunchSession 拉一次。
     DshHost.bindOpenSession(_openSessionFromNotify);
+    // 扫码配对（0.88）：前台推送 + 冷启动拉取，两条路汇到同一个处理。
+    DshHost.bindPairUri(_openPairFromUri);
+    DshHost.takePairUri().then((uri) {
+      if (uri != null && uri.isNotEmpty) _openPairFromUri(uri);
+    });
     DshHost.takeLaunchSession().then((id) {
       if (id != null && id.isNotEmpty) _openSessionFromNotify(id);
     });
@@ -303,6 +313,28 @@ class _AppShellState extends State<AppShell> {
   /// 从通知打开会话：查 cwd（live 登记或磁盘索引），带着工作区恢复。
   /// 查不到 cwd 也照样打开 —— ChatPage 的 resume 路径会自己兜底；
   /// 比起"点了通知只落到首页"，跳到会话哪怕工作区不完美也是前进。
+  /// 扫码配对（0.88，C2）：把 `dsh-mobile://pair?...` 交给配对页自动填好。
+  ///
+  /// 两条路：冷启动用 takePairUri 拉一次，App 已在前台靠 onPairUri 推送。
+  /// 打不开配对页（比如当前在别的 Tab）也照样 push —— 配对是独立页面，
+  /// 从哪儿进来都应该能到。
+  void _openPairFromUri(String uri) {
+    debugPrint('[dsh-nav] 扫码配对 → 打开配对页');
+    // ⚠️ 真机踩坑（2026-12-12）：PairPage 用 `context.watch<BridgeState>()`，
+    // 而 BridgeState 之前**没有任何地方注册 Provider**（这页原本没有入口，
+    // 属于代码在、进不去的状态）→ 直接 push 会抛
+    // `Provider<BridgeState> not found`，界面一片空白。
+    // 这里就地给它一个 Provider：配对是独立流程，生命周期与对话壳无关。
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ChangeNotifierProvider<BridgeState>(
+          create: (_) => BridgeState(CredentialsStore()),
+          child: PairPage(initialUri: uri),
+        ),
+      ),
+    );
+  }
+
   /// 打开内置演示会话（0.88）。
   void _openDemoSession() {
     final demo = airplaneGameDemo();

@@ -170,6 +170,9 @@ class MainActivity : FlutterActivity() {
      */
     private var pendingImportResult: MethodChannel.Result? = null
 
+    /// 0.88（C2）：冷启动时扫到的配对 URI（扫码唤起 App）。
+    private var pendingPairUri: String? = null
+
     /// 0.88：冷启动时从通知 Intent 里取出的会话 id —— Dart 壳层就绪后
     /// 调 takeLaunchSession 取走并清空（一次性语义）。
     private var pendingOpenSessionId: String? = null
@@ -182,6 +185,17 @@ class MainActivity : FlutterActivity() {
     /// 推不动（引擎未就绪/异常）就退回暂存，别让点击丢失。
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
+        // 扫码配对：App 已在前台/后台时，扫码同样要生效。
+        val pairUri = extractPairUri(intent)
+        if (pairUri != null) {
+            val pushed = try {
+                channel?.invokeMethod("pairUri", pairUri)
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (!pushed) pendingPairUri = pairUri
+        }
         val id = extractSessionId(intent)
         if (id == null) return
         val pushed = try {
@@ -191,6 +205,15 @@ class MainActivity : FlutterActivity() {
             false
         }
         if (!pushed) pendingOpenSessionId = id
+    }
+
+    /// 扫到的配对 URI：只认 `dsh-mobile://pair?...`，其它一律不管。
+    private fun extractPairUri(intent: android.content.Intent?): String? {
+        if (intent == null) return null
+        if (intent.action != android.content.Intent.ACTION_VIEW) return null
+        val d = intent.data ?: return null
+        if (d.scheme != "dsh-mobile" || d.host != "pair") return null
+        return d.toString()
     }
 
     /// 只认我们自己的通知动作，不吞别的入口。
@@ -326,6 +349,7 @@ class MainActivity : FlutterActivity() {
         // 冷启动路径里 Flutter 引擎还没跑，这里直接把 extra 记下，
         // Dart 壳层起来后用 takeLaunchSession 主动拉取并清空。
         pendingOpenSessionId = extractSessionId(intent)
+        pendingPairUri = extractPairUri(intent)
 
         // 让系统先把**外部私有目录**创建出来（2026-10-31）。
         //
@@ -828,6 +852,12 @@ class MainActivity : FlutterActivity() {
                         val body = call.argument<String>("body") ?: ""
                         val tag = call.argument<String>("tag") ?: ""
                         result.success(DshSessionNotify.notify(this, title, body, tag))
+                    }
+                    // 0.88（C2）：拉取「扫码冷启动」的配对 URI（一次性）。
+                    "takePairUri" -> {
+                        val u = pendingPairUri
+                        pendingPairUri = null
+                        result.success(u)
                     }
                     // 0.88：Dart 壳层启动后拉取「从通知冷启动」的会话 id（一次性）。
                     "takeLaunchSession" -> {

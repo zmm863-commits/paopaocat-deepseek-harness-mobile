@@ -2,8 +2,12 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter/material.dart';
-import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:material_ui/material_ui.dart';
+// material_ui 也导出同名的 GlobalMaterialLocalizations（它自带一份 Material 本地化）。
+// 两套并存时这个名字会歧义 —— 这里只向 flutter_localizations 要 Widgets/Cupertino，
+// Material 那份统一用 material_ui 的（与 MaterialApp/Theme 同一套，才不会错配）。
+import 'package:flutter_localizations/flutter_localizations.dart'
+    hide GlobalMaterialLocalizations;
 
 import 'i18n/app_language.dart';
 import 'package:flutter/semantics.dart';

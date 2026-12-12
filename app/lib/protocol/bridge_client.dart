@@ -20,6 +20,7 @@ class BridgeClient {
     required this.port,
     this.useTls = false,
     this.fingerprint,
+    this.relayUrl,
     this.onLog,
   });
 
@@ -32,6 +33,17 @@ class BridgeClient {
   /// 证书 SHA-256 指纹（形如 `AA:BB:…`）。wss 下**必须**提供：
   /// 我们不做"盲信任自签证书"，没有指纹就拒绝连接。
   final String? fingerprint;
+
+  /// 公网/中继地址（0.88，C1）：非空时**直接连它**，忽略 host/port。
+  ///
+  /// 为什么要单开这个字段而不是让用户把域名填进 host：两条路的信任模型不同。
+  ///   * 局域网直连：桥用的是**自签证书**，所以必须 pin 指纹（见 [fingerprint]）；
+  ///   * 公网中继（Cloudflare Tunnel / frp + 自己的域名）：入口是**合法 CA 证书**，
+  ///     指纹每天都在变，pin 它反而连不上。这时靠系统 CA 校验即可 ——
+  ///     设备身份另有配对码 + device token 保证，TLS 只负责"路上不被看"。
+  ///
+  /// 所以：relayUrl 非空 = 走公网模式（不 pin）；否则走局域网模式（wss 必须 pin）。
+  final String? relayUrl;
 
   final void Function(String message)? onLog;
 
@@ -67,14 +79,34 @@ class BridgeClient {
     return normalizeFingerprint(actual) == normalizeFingerprint(expected);
   }
 
+  /// 本次连接用的 URI（公网模式直接用 relayUrl，局域网模式按 host/port 拼）。
+  Uri get uri {
+    final relay = relayUrl?.trim();
+    if (relay != null && relay.isNotEmpty) {
+      final u = Uri.parse(relay);
+      return u;
+    }
+    final scheme = useTls ? 'wss' : 'ws';
+    return Uri.parse('$scheme://$host:$port');
+  }
+
   Future<void> connect() async {
     await disconnect();
-    final scheme = useTls ? 'wss' : 'ws';
-    final uri = Uri.parse('$scheme://$host:$port');
-    _log(tr('连接 {0}{1}', [uri, useTls ? '（已 pin 证书指纹）' : '']));
+    final relay = relayUrl?.trim();
+    final isRelay = relay != null && relay.isNotEmpty;
+    final uri = this.uri;
+    _log(tr('连接 {0}{1}', [
+      uri,
+      isRelay
+          ? '（公网中继 · 系统 CA 校验）'
+          : (useTls ? '（已 pin 证书指纹）' : '')
+    ]));
 
     WebSocketChannel channel;
-    if (useTls) {
+    if (isRelay) {
+      // 公网模式：走系统 CA。**不** pin 指纹（入口证书是 CA 签的，且会轮换）。
+      channel = IOWebSocketChannel.connect(uri);
+    } else if (useTls) {
       if (fingerprint == null || fingerprint!.trim().isEmpty) {
         throw StateError(tr('wss 必须提供证书指纹——没有指纹就不该信任自签证书'));
       }

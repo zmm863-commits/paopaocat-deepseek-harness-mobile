@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../data/workspace_store.dart';
 import '../../i18n/dsh_i18n.dart';

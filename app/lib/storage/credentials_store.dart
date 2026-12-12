@@ -8,6 +8,7 @@ class ConnectionSettings {
     required this.port,
     this.useTls = false,
     this.fingerprint,
+    this.relayUrl,
     this.deviceId,
     this.deviceToken,
   });
@@ -17,6 +18,12 @@ class ConnectionSettings {
 
   /// wss 模式：桥存在 `tls/bridge.pfx` 时为 true。
   final bool useTls;
+
+  /// 公网/中继地址（0.88，C1），如 `wss://xxx.trycloudflare.com`。
+  ///
+  /// 非空时连接直接用它、**不 pin 指纹**（入口是合法 CA 证书，见 BridgeClient.relayUrl）。
+  /// 空 = 局域网直连模式，行为与以前完全一致。
+  final String? relayUrl;
 
   /// 证书 SHA-256 指纹（wss 下必填，用于 pin）。
   final String? fingerprint;
@@ -50,6 +57,7 @@ class CredentialsStore {
   static const _kPort = 'bridge_port';
   static const _kUseTls = 'bridge_use_tls';
   static const _kFingerprint = 'bridge_cert_fingerprint';
+  static const _kRelayUrl = 'bridge_relay_url';
   static const _kDeviceId = 'bridge_device_id';
   static const _kTokenKey = 'bridge_device_token';
 
@@ -67,6 +75,7 @@ class CredentialsStore {
       port: port,
       useTls: prefs.getBool(_kUseTls) ?? false,
       fingerprint: prefs.getString(_kFingerprint),
+      relayUrl: prefs.getString(_kRelayUrl),
       deviceId: deviceId,
       deviceToken: token,
     );
@@ -77,6 +86,7 @@ class CredentialsStore {
     required int port,
     bool useTls = false,
     String? fingerprint,
+    String? relayUrl,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kHost, host);
@@ -86,6 +96,12 @@ class CredentialsStore {
       await prefs.remove(_kFingerprint);
     } else {
       await prefs.setString(_kFingerprint, fingerprint.trim());
+    }
+    // 公网地址：空就清掉（回到局域网直连模式）。
+    if (relayUrl == null || relayUrl.trim().isEmpty) {
+      await prefs.remove(_kRelayUrl);
+    } else {
+      await prefs.setString(_kRelayUrl, relayUrl.trim());
     }
   }
 

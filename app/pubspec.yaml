@@ -7,6 +7,7 @@ environment:
   sdk: ^3.0.0
 
 dependencies:
+  material_ui: ^1.13.0
   # 本机离线配音（2026-10-13，B 方案）：sherpa-onnx（Apache-2.0）的官方 Flutter 包。
   # 它会带进来**按 ABI 拆分**的原生库包（sherpa_onnx_android_arm64 等），
   # 我们只出 arm64-v8a（见 android/gradle.properties 的 dshAbi），

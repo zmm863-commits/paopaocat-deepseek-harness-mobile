@@ -9,7 +9,7 @@
 // 或者把 maxLines 去掉，这个性质就悄悄消失了，而且**没有任何测试会红**。
 // 这张网守的就是这两条。
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dsh_mobile/ui/widgets/input_bar.dart';
 

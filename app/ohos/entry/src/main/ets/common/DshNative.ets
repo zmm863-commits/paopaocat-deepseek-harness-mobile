@@ -20,8 +20,11 @@
 import { MethodChannel, MethodCall, MethodResult } from '@ohos/flutter_ohos';
 import { BinaryMessenger } from '@ohos/flutter_ohos';
 import { fileIo } from '@kit.CoreFileKit';
+import { picker } from '@kit.CoreFileKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { cameraPicker, camera } from '@kit.CameraKit';
 import { zlib } from '@kit.BasicServicesKit';
-import { common } from '@kit.AbilityKit';
+import { common, abilityAccessCtrl, Permissions, bundleManager } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { NodeHost } from './NodeHost';
@@ -350,6 +353,7 @@ export class DshNative {
           }
           const stdoutPath = (opts.get('stdoutPath') as string) ?? '';
           const tracePath = (opts.get('tracePath') as string) ?? '';
+          const useSocket = (opts.get('useSocket') as boolean) ?? false;
           hilog.info(DOMAIN, TAG, 'startNode 参数：args=%{public}d 项 stdout=%{public}s', argvList.length, stdoutPath);
           if (argvList.length === 0) {
             result.error('BAD_ARGS', 'startNode 需要 args 数组', null);
@@ -358,7 +362,7 @@ export class DshNative {
           if (this.nodeHost === null) {
             this.nodeHost = new NodeHost(this.ctx);
           }
-          this.nodeHost.startCustom(argvList, envObj, stdoutPath, tracePath)
+          this.nodeHost.startCustom(argvList, envObj, stdoutPath, tracePath, useSocket)
             .then((r) => {
               const m: Map<string, Object> = new Map<string, Object>();
               m.set('ok', r.ok);
@@ -376,6 +380,25 @@ export class DshNative {
             });
           return;
         }
+        case 'nodeHasPipe': {
+          result.success(this.nodeHost !== null && this.nodeHost.hasPipe());
+          return;
+        }
+        case 'nodeReadPipe': {
+          // 没起来 → 空串（Dart 侧轮询时靠它判断"还没通"）
+          const chunk = this.nodeHost !== null ? this.nodeHost.readPipe() : '';
+          result.success(chunk);
+          return;
+        }
+        case 'nodeWritePipe': {
+          if (this.nodeHost === null) {
+            result.success(0);
+            return;
+          }
+          const text = call.args as string;
+          result.success(this.nodeHost.writePipe(text));
+          return;
+        }
         case 'deviceInfo':
           result.success(this.deviceInfoMap());
           return;
@@ -387,6 +410,34 @@ export class DshNative {
           // 鸿蒙的通知授权模型与 Android 不同，先如实回答"未请求"
           result.success('not_determined');
           return;
+        case 'pickMedia':
+        case 'pickFile':
+        case 'takePhoto': {
+          // 2026-12-03：鸿蒙侧补上系统选择器。之前这三个方法在鸿蒙上没实现 →
+          // 「设置 → 壁纸 → 选择壁纸」、聊天加附件、读 PDF、剪辑选视频全部静默失败。
+          this.pickIntoAttachments(method)
+            .then((p: string | null) => result.success(p))
+            .catch((e: BusinessError) => result.error('PICK_FAILED', `${e}`, null));
+          return;
+        }
+        case 'permissionStatus': {
+          // 2026-12-03：鸿蒙侧补上权限查询。之前这通道没有实现 → Dart 侧读到
+          // MissingPluginException(permissionStatus)，于是「设置 → 手机权限」
+          // 整块显示"读取权限失败"，依赖相册的选择壁纸/从相册选图全部静默失败。
+          this.permissionStatusMap()
+            .then((m: Map<string, string>) => result.success(m))
+            .catch((e: BusinessError) => result.error('NATIVE_ERROR', `${e}`, null));
+          return;
+        }
+        case 'requestPermissions': {
+          const args = call.args as Record<string, string[]>;
+          const keys: string[] = (args !== null && args !== undefined && args['keys'] !== undefined)
+            ? args['keys'] : [];
+          this.requestPermissionList(keys)
+            .then((m: Map<string, string>) => result.success(m))
+            .catch((e: BusinessError) => result.error('NATIVE_ERROR', `${e}`, null));
+          return;
+        }
         case 'moveToBackground':
           // 鸿蒙的等价动作是 moveAbilityToBackground（在 UIAbilityContext 上）
           this.ctx.moveAbilityToBackground().catch(() => {});
@@ -407,6 +458,157 @@ export class DshNative {
       hilog.error(DOMAIN, TAG, '%{public}s 抛异常: %{public}s', method, `${e}`);
       result.error('NATIVE_ERROR', `${e}`, null);
     }
+  }
+
+  // ── 系统选择器（2026-12-03 新增）──────────────────────────────
+  //
+  // Dart 侧（lib/local/dsh_runtime.dart::pickAttachment）约定：
+  //   media  → 'pickMedia'（相册：图/视频）
+  //   photo  → 'takePhoto'（拍照）
+  //   其他   → 'pickFile'（文件管理器，任意文件）
+  // 返回 App 私有目录 files/attachments/ 下的真实绝对路径；用户取消返回 null。
+  //
+  // 鸿蒙的 picker 给的是 uri（file://media/... 或 file://docs/...），不能直接当路径用，
+  // 所以这里统一「打开 uri → 拷进 attachments/ → 返回拷贝后的绝对路径」。
+  private extOfUri(uri: string): string {
+    const q = uri.indexOf('?');
+    const clean = q >= 0 ? uri.substring(0, q) : uri;
+    const dot = clean.lastIndexOf('.');
+    const slash = clean.lastIndexOf('/');
+    if (dot > slash && dot >= 0) {
+      const ext = clean.substring(dot);
+      if (ext.length <= 8) {
+        return ext.toLowerCase();
+      }
+    }
+    return '';
+  }
+
+  private async copyUriToAttachments(uri: string): Promise<string> {
+    const dir = `${this.filesDir}/attachments`;
+    const dirFile = fileIo.openSync(dir, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
+    fileIo.closeSync(dirFile);
+    const stamp = `${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
+    const dst = `${dir}/${stamp}${this.extOfUri(uri)}`;
+    const src = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+    try {
+      const out = fileIo.openSync(dst, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
+      try {
+        fileIo.copyFileSync(src.fd, out.fd);
+      } finally {
+        fileIo.closeSync(out);
+      }
+    } finally {
+      fileIo.closeSync(src);
+    }
+    return dst;
+  }
+
+  private async pickIntoAttachments(method: string): Promise<string | null> {
+    let uri: string = '';
+    if (method === 'pickMedia') {
+      const p = new photoAccessHelper.PhotoViewPicker();
+      const opt = new photoAccessHelper.PhotoSelectOptions();
+      opt.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE;
+      opt.maxSelectNumber = 1;
+      const res = await p.select(opt);
+      if (res !== null && res !== undefined && res.photoUris !== undefined &&
+        res.photoUris.length > 0) {
+        uri = res.photoUris[0];
+      }
+    } else if (method === 'takePhoto') {
+      // 2026-12-03：鸿蒙用相机 Kit 的 cameraPicker（系统相机界面，拍完直接把 uri 交回来）。
+      // 它不要求应用自持 CAMERA 权限 —— 拍照在系统相机里完成，我们只拿结果。
+      const shot = await cameraPicker.pick(this.ctx,
+        [cameraPicker.PickerMediaType.PHOTO], {
+          cameraPosition: camera.CameraPosition.CAMERA_POSITION_BACK,
+        });
+      if (shot !== null && shot !== undefined && shot.resultCode === 0 &&
+        shot.resultUri !== undefined && shot.resultUri.length > 0) {
+        uri = shot.resultUri;
+      }
+    } else {
+      const dp = new picker.DocumentViewPicker(this.ctx);
+      const opt = new picker.DocumentSelectOptions();
+      opt.maxSelectNumber = 1;
+      const res = await dp.select(opt);
+      if (res !== null && res !== undefined && res.length > 0) {
+        uri = res[0];
+      }
+    }
+    if (uri.length === 0) {
+      return null; // 用户取消
+    }
+    return await this.copyUriToAttachments(uri);
+  }
+
+  // ── 权限（2026-12-03 新增）──────────────────────────────────
+  //
+  // Dart 侧约定（lib/local/dsh_runtime.dart::permissionStatus）：
+  //   键 microphone / location / photos / notifications
+  //   值 granted / denied / permanently-denied / not-declared
+  //
+  // 鸿蒙的映射：
+  //   microphone    → ohos.permission.MICROPHONE（normal，可直接申请）
+  //   location      → ohos.permission.APPROXIMATELY_LOCATION（normal）
+  //   photos        → ohos.permission.READ_IMAGEVIDEO（**restricted**：需 AGC 申请 ACL，
+  //                   普通应用申请会直接 returned denied —— 所以相册类入口在拿到 ACL 前
+  //                   仍然不可用，这是平台限制不是代码问题）
+  //   notifications → 鸿蒙的通知授权在系统设置里由用户开，没有运行时申请接口 → not-declared
+  private static readonly PERM_MAP: Record<string, string> = {
+    'microphone': 'ohos.permission.MICROPHONE',
+    'location': 'ohos.permission.APPROXIMATELY_LOCATION',
+    'photos': 'ohos.permission.READ_IMAGEVIDEO',
+    'notifications': '',
+  };
+
+  private static readonly PERM_KEYS: string[] = ['microphone', 'location', 'photos',
+    'notifications'];
+
+  private async checkOnePermission(key: string): Promise<string> {
+    const perm: string = DshNative.PERM_MAP[key] ?? '';
+    if (perm.length === 0) {
+      return 'not-declared';
+    }
+    try {
+      const at = abilityAccessCtrl.createAtManager();
+      const info = await bundleManager.getBundleInfoForSelf(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
+      const tokenId: number = info.appInfo.accessTokenId;
+      const st = await at.checkAccessToken(tokenId, perm as Permissions);
+      return st === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED ? 'granted' : 'denied';
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'check %{public}s 失败: %{public}s', key, `${e}`);
+      return 'not-declared';
+    }
+  }
+
+  private async permissionStatusMap(): Promise<Map<string, string>> {
+    const m: Map<string, string> = new Map<string, string>();
+    for (const k of DshNative.PERM_KEYS) {
+      m.set(k, await this.checkOnePermission(k));
+    }
+    return m;
+  }
+
+  private async requestPermissionList(keys: string[]): Promise<Map<string, string>> {
+    const perms: Permissions[] = [];
+    for (const k of keys) {
+      const p: string = DshNative.PERM_MAP[k] ?? '';
+      if (p.length > 0) {
+        perms.push(p as Permissions);
+      }
+    }
+    if (perms.length > 0) {
+      try {
+        const at = abilityAccessCtrl.createAtManager();
+        await at.requestPermissionsFromUser(this.ctx, perms);
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'requestPermissions 失败: %{public}s', `${e}`);
+      }
+    }
+    // 申请后重新读一遍真实状态（鸿蒙可能在弹框里被拒）
+    return this.permissionStatusMap();
   }
 
   private deviceInfoMap(): Map<string, string> {

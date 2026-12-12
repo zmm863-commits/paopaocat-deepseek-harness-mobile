@@ -5,7 +5,7 @@
 //   ② 里面的「谁回答」切换、主 Bot 提示等交互逻辑有参考价值。
 // 但**它的会话路径（ACP）有已知的底座短板**（acp profile 是最小组合），
 // 详见 docs/BOT-TEST.md 里 2026-10-17 那段「为什么回到网页版」。
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../local/bot_team.dart';
 import '../theme/dsh_tokens.dart';

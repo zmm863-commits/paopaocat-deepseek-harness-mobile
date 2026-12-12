@@ -1,0 +1,13 @@
+{
+  "name": "undici",
+  "version": "0.0.0-dsh-ohos-shim",
+  "type": "module",
+  "main": "./index.cjs",
+  "exports": {
+    ".": {
+      "import": "./index.mjs",
+      "require": "./index.cjs",
+      "default": "./index.mjs"
+    }
+  }
+}
