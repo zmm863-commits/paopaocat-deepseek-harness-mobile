@@ -258,7 +258,28 @@ class WorkspaceStore extends ChangeNotifier {
     for (final s in _live) {
       if (s.cwd != path) continue;
       if (s.emptyShell) continue;
-      if (seen.add(s.id)) out.add(_withCustomTitle(s));
+      // 2026-12-12 真机：本次运行的会话（正在进行的）标题可能还是空的 ——
+      // 它的标题要等 DSH 自己跑几轮才生成，而磁盘索引那边早就有标题了。
+      // 以前这里只看 live 那份，于是抽屉里冒出一条「未命名会话」。
+      // 现在标题为空就回落到磁盘索引同一 id 的标题（不覆盖已有标题）。
+      var eff = s;
+      if ((s.title == null || s.title!.trim().isEmpty)) {
+        for (final d in _disk) {
+          if (d.id == s.id && d.title != null && d.title!.trim().isNotEmpty) {
+            eff = DshSession(
+              id: s.id,
+              cwd: s.cwd,
+              title: d.title,
+              live: s.live,
+              createdAt: s.createdAt ?? d.createdAt,
+              emptyShell: s.emptyShell,
+              totalTokens: s.totalTokens ?? d.totalTokens,
+            );
+            break;
+          }
+        }
+      }
+      if (seen.add(eff.id)) out.add(_withCustomTitle(eff));
     }
     for (final s in _disk) {
       if (s.cwd != path) continue;

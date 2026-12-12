@@ -44,4 +44,21 @@ void main() {
     ws.noteSession(id: 'sess-x-1234567890', cwd: '/tmp/ws/fresh', title: 'X 会话');
     expect(ws.cwdOfSession('sess-x-1234567890'), '/tmp/ws/fresh');
   });
+
+  test('live 会话标题为空时回落到磁盘标题（真机「未命名会话」那条）', () async {
+    final ws = WorkspaceStore('/tmp/dsh-test-home5');
+    await ws.refreshIndex(() async => <DshSession>[
+          DshSession(
+              id: 'sess-live-1234567890',
+              cwd: '/tmp/ws/gamma',
+              title: '做一个手机端飞机游戏'),
+        ]);
+    // 本次运行的会话：有 id 没有标题（标题要等 DSH 自己生成）
+    ws.noteSession(
+        id: 'sess-live-1234567890', cwd: '/tmp/ws/gamma', title: '');
+    final list = ws.sessionsOf('/tmp/ws/gamma');
+    expect(list, hasLength(1));
+    expect(list.single.title, '做一个手机端飞机游戏',
+        reason: '正在进行的会话不该显示「未命名」—— 磁盘那边有标题就用它');
+  });
 }
