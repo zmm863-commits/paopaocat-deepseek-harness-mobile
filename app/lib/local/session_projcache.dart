@@ -70,18 +70,24 @@ Map<String, int> scanTranscriptSizes(String dshHome) {
 /// 一条会话在磁盘上的两件事：**是不是空壳** + **用了多少 token**（意见 2 要显示用量）。
 ///
 /// 两者同源（都在那份投影缓存里），所以一次读出来，不要为同一份文件读两遍。
-({SessionContentState state, int? totalTokens}) readSessionFacts({
+({SessionContentState state, int? totalTokens, String? title}) readSessionFacts({
   required String dshHome,
   required String sessionId,
   Map<String, int>? transcriptBytes,
 }) {
   if (dshHome.isEmpty || sessionId.isEmpty) {
-    return (state: SessionContentState.unknown, totalTokens: null);
+    return (state: SessionContentState.unknown, totalTokens: null, title: null);
   }
   final rows = _readProjcacheRows(dshHome, sessionId);
   final bytes = transcriptBytes?[sessionId];
 
   final tokens = rows == null ? null : _totalsIn(_valOf(rows['tokenUsage']));
+  // 会话标题（2026-12-12 用户报「会话列表全是未命名会话」）。
+  // 投影缓存里有一行 `title`，`val` 就是 DSH 自己起的标题（本机实测：
+  // `{"ver":1,"seq":170785,"val":"DSH打包桌面安装版"}`）。
+  // 之前这里只读了 `titleInput.count`（标题被取过几次），**从没读过标题本身**，
+  // 所以磁盘会话的 title 一直是 null → 列表里全是「未命名会话」。
+  final title = rows == null ? null : _stringIn(_valOf(rows['title']));
 
   SessionContentState state;
   if (rows == null) {
@@ -103,7 +109,7 @@ Map<String, int> scanTranscriptSizes(String dshHome) {
       state = SessionContentState.unknown;
     }
   }
-  return (state: state, totalTokens: tokens);
+  return (state: state, totalTokens: tokens, title: title);
 }
 
 /// 判断 [sessionId] 这条会话在磁盘上有没有真实内容（[readSessionFacts] 的薄封装）。
@@ -159,6 +165,21 @@ Object? _valOf(Object? row) => row is Map ? (row['val'] ?? row) : row;
 int? _countIn(Object? row) {
   if (row is! Map) return null;
   return _firstInt(row['val']) ?? _firstInt(row);
+}
+
+/// 从 `{val: "标题"}` / `"标题"` 这类形状里取一个非空字符串（取不到返回 null）。
+String? _stringIn(Object? v) {
+  if (v is String) {
+    final t = v.trim();
+    return t.isEmpty ? null : t;
+  }
+  if (v is Map) {
+    for (final k in const ['val', 'text', 'value', 'title']) {
+      final x = _stringIn(v[k]);
+      if (x != null) return x;
+    }
+  }
+  return null;
 }
 
 int? _firstInt(Object? v) {

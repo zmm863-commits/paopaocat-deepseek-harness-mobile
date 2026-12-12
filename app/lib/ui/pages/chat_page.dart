@@ -470,6 +470,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     // 那最后几十毫秒的字就永久少一截。
     _flushTimer?.cancel();
     _flushTimer = null;
+    _voiceAutoStop?.cancel();
+    _voiceAutoStop = null;
     _pendingText.forEach((key, buf) {
       final add = buf.toString();
       if (add.isEmpty) return;
@@ -2405,6 +2407,36 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
   }
 
+  /// 点麦克风：开始 / 结束语音输入（2026-12-12 用户实测「点击没有反应」）。
+  ///
+  /// 与 [_onVoiceState]（长按按住说话）的分工：
+  ///   * 点击 → **开始听**，再点一下 → 停止并出结果。这是手机用户的默认直觉。
+  ///   * 长按 → 按住期间听，松手出结果（保留旧习惯，两者共用同一套识别通道）。
+  ///
+  /// 防呆：识别中按钮变红，且 30 秒自动结束 —— 用户点开就去干别的、
+  /// 或者环境太吵一直识别不到，不能让它无限录音。
+  void _onMicTap() {
+    if (_speechRunning) {
+      _voiceAutoStop?.cancel();
+      _voiceAutoStop = null;
+      unawaited(_stopSpeech());
+      return;
+    }
+    _startSpeech();
+    _voiceAutoStop?.cancel();
+    _voiceAutoStop = Timer(const Duration(seconds: 30), () {
+      if (!_speechRunning || !mounted) return;
+      debugPrint('[chat] 语音输入到 30 秒上限，自动结束');
+      unawaited(_stopSpeech());
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(context.tr('语音输入已到 30 秒上限，先按这次听到的内容处理'))),
+      );
+    });
+  }
+
+  /// 点开麦克风后的 30 秒上限（只用于点击模式；长按模式松手即停）。
+  Timer? _voiceAutoStop;
+
   /// 「按住说话」状态变化。
   ///
   /// 2026-10-05 修正（用户反馈「语音依然无法使用，开通了麦克风权限也不行」）：
@@ -2432,7 +2464,14 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   void _startSpeech() {
     if (_speechRunning) return;
     _speechRunning = true;
-    unawaited(_speakToText().whenComplete(() => _speechRunning = false));
+    // 按钮要立刻变成"录音中"——之前这里没有 setState，点了看不出任何变化。
+    if (mounted) setState(() {});
+    unawaited(_speakToText().whenComplete(() {
+      _voiceAutoStop?.cancel();
+      _voiceAutoStop = null;
+      if (!mounted) return;
+      setState(() => _speechRunning = false);
+    }));
   }
 
   /// 松手：让原生停止录音；识别结果由上面那个未完成的 [_speakToText] 返回。
@@ -3210,7 +3249,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       ),
       child: InputBar(
         controller: _input,
-        hintText: context.tr('按住说话'),
+        hintText: context.tr('说点什么'),
         modelName: widget.models.selectedName,
         enabled: !_running,
         running: _running,
@@ -3218,6 +3257,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         canSend: _hasInput,
         voiceHeld: _voiceHeld,
         onVoiceState: _onVoiceState,
+        speechRunning: _speechRunning,
+        onMicTap: _onMicTap,
         onSend: _send,
         onCancel: _cancel,
         // 长按发送键选「怎么发」（只在运行中给，空闲时短按就是发送）

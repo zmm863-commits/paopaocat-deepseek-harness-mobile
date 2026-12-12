@@ -1355,7 +1355,11 @@ class MainActivity : FlutterActivity() {
         // 没有 RECORD_AUDIO 会直接回调 error=9（用户反馈的"语音依然不能使用"）。
         // 而系统识别 Intent 那条路由系统 App 自己录音，本应用**不需要**麦克风权限 ——
         // 所以设备端不可用的机器（比如用户那台没有任何识别服务）不应该被白弹一次授权。
-        if (onDeviceSpeechUsable() &&
+        // 2026-12-12：服务式识别（SpeechRecognizer 直连 voice_recognition_service）
+        // 也要麦克风权限 —— 之前只在"设备端离线可用"时才申请，于是
+        // 「系统有识别服务但没走设备端」的机器（用户这台 Moto/联想）永远拿不到权限，
+        // 直接掉到启动识别界面那条路再失败。
+        if ((onDeviceSpeechUsable() || speechServiceUsable()) &&
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -1364,6 +1368,22 @@ class MainActivity : FlutterActivity() {
             return
         }
         recognizeSpeechGranted(result)
+    }
+
+    /**
+     * 系统配置了能用的语音识别服务（`voice_recognition_service`）。
+     *
+     * 与 [onDeviceSpeechUsable] 的区别：那个要求 Android 12+ 的**设备端离线**能力；
+     * 这个只要系统里有识别服务即可（可能联网，由厂商服务决定）。
+     * 用户这台机的 `voice_recognition_service` 是联想自家的 LeRecognitionService，
+     * 它能用，但既不是设备端离线、也不注册 RECOGNIZE_SPEECH 这个 Activity ——
+     * 所以两条老路都不通。这是第三条路。
+     */
+    private fun speechServiceUsable(): Boolean = try {
+        SpeechRecognizer.isRecognitionAvailable(this)
+    } catch (e: Throwable) {
+        Log.w(TAG, "isRecognitionAvailable failed: ${e.message}")
+        false
     }
 
     /** Android 12+ 且系统报告"设备端识别可用"。 */
@@ -1390,8 +1410,84 @@ class MainActivity : FlutterActivity() {
                 Log.w(TAG, "on-device speech probe failed: ${e.message}")
             }
         }
-        // 回退：老的系统 Intent（需要设备上有识别应用/服务）。
+        // 第二条：直连系统配置的识别服务（voice_recognition_service）。
+        // 这条不弹界面、不需要系统里有 RECOGNIZE_SPEECH 的 Activity，
+        // 但要求服务本身可用。2026-12-12 补：之前完全没有这条路，
+        // 于是"服务配了、Activity 没注册"的机器（本例）必然失败。
+        if (speechServiceUsable()) {
+            Log.i(TAG, "on-device unavailable, trying system recognition service")
+            startServiceSpeech(result)
+            return
+        }
+        // 第三条（兜底）：老的系统 Intent（需要设备上有识别应用/服务）。
         launchSpeech(result)
+    }
+
+    /**
+     * 走系统语音识别服务（[SpeechRecognizer.createSpeechRecognizer]）。
+     *
+     * 与设备端那条的唯一区别是 recognizer 的来源：这里用系统配置的服务，
+     * 可能联网、也由厂商决定效果；成败都**如实回调**（null = 没识别到）。
+     */
+    private fun startServiceSpeech(result: MethodChannel.Result) {
+        var recognizer: SpeechRecognizer? = null
+        var replied = false
+
+        fun finish(text: String?) {
+            if (replied) return
+            replied = true
+            try {
+                recognizer?.destroy()
+            } catch (_: Throwable) {
+            }
+            speechRecognizer = null
+            result.success(text)
+        }
+
+        try {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        } catch (e: Throwable) {
+            Log.w(TAG, "createSpeechRecognizer failed: ${e.message}")
+            // 服务建不起来 → 还有 Intent 那条兜底，别在这里直接判死。
+            if (speechServiceUsable()) finish(null) else launchSpeech(result)
+            return
+        }
+        speechRecognizer = recognizer
+
+        recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
+            override fun onReadyForSpeech(params: android.os.Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+
+            override fun onError(error: Int) {
+                Log.w(TAG, "service speech error=$error")
+                finish(null)
+            }
+
+            override fun onResults(results: android.os.Bundle?) {
+                val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                finish(list?.firstOrNull())
+            }
+
+            override fun onPartialResults(partialResults: android.os.Bundle?) {}
+            override fun onEvent(eventType: Int, params: android.os.Bundle?) {}
+        })
+
+        val intent = android.content.Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        }
+        try {
+            recognizer.startListening(intent)
+        } catch (e: Throwable) {
+            Log.w(TAG, "service speech startListening failed: ${e.message}")
+            finish(null)
+        }
+        // 兜底：40 秒还没回调就当没识别到（用户可能点了开始就放下手机）。
+        mainHandler.postDelayed({ finish(null) }, 40_000)
     }
 
     /** Android 12+ 的设备端离线识别（不走 Intent，直接回调）。 */

@@ -69,6 +69,9 @@ Future<List<DshSession>> listPersistedSessions(
         createdAt: r.createdAt,
         emptyShell: empty,
         totalTokens: facts.totalTokens,
+        // 标题取自投影缓存的 `title` 行（DSH 自己起的，不编）。
+        // 2026-12-12 用户报「会话列表全是未命名会话」——根因就是这里一直没填 title。
+        title: facts.title,
       ));
     }
     if (botSessions > 0) {

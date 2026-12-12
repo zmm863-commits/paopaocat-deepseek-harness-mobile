@@ -55,6 +55,8 @@ class InputBar extends StatefulWidget {
     this.canSend = false,
     this.voiceHeld = false,
     this.onVoiceState,
+    this.speechRunning = false,
+    this.onMicTap,
     this.onSendLongPress,
   });
 
@@ -84,6 +86,16 @@ class InputBar extends StatefulWidget {
 
   /// 按住状态变化：`held=true` 按下，`false` 松开
   final void Function(bool held)? onVoiceState;
+
+  /// 语音正在识别（点一下麦克风开始 → 再点一下结束，见 [onMicTap]）。
+  final bool speechRunning;
+
+  /// 点麦克风：非识别中 → 开始识别；识别中 → 结束并出结果。
+  ///
+  /// 为什么必须有它（2026-12-12 用户实测「右边有个麦克风的按钮，点击没有反应」）：
+  /// 之前这个圆钮**只挂了长按手势**（onLongPressStart/End），点它一点反应都没有；
+  /// 而圆钮的视觉暗示就是"点一下"。长按作为兼容保留，点击成为主路径。
+  final VoidCallback? onMicTap;
 
   /// **长按发送键**弹出「发送方式」菜单（排队 / 中断并发送）。
   ///
@@ -149,7 +161,9 @@ class _InputBarState extends State<InputBar> {
               _VoiceButton(
                 enabled: widget.enabled && !widget.running,
                 held: widget.voiceHeld,
+                recording: widget.speechRunning,
                 onState: widget.onVoiceState,
+                onTap: widget.onMicTap,
               ),
             ] else ...[
               const SizedBox(width: 8),
@@ -332,11 +346,19 @@ class _VoiceButton extends StatefulWidget {
     required this.enabled,
     required this.held,
     required this.onState,
+    this.recording = false,
+    this.onTap,
   });
 
   final bool enabled;
   final bool held;
   final void Function(bool held)? onState;
+
+  /// 正在识别（点击开始后、再点结束前）—— 按钮变强调色并显示脉冲。
+  final bool recording;
+
+  /// 点一下：开始 / 结束（详见 [InputBar.onMicTap] 的说明）。
+  final VoidCallback? onTap;
 
   @override
   State<_VoiceButton> createState() => _VoiceButtonState();
@@ -347,11 +369,16 @@ class _VoiceButtonState extends State<_VoiceButton> {
   Widget build(BuildContext context) {
     final on = widget.enabled;
     final m = DshMotion.of();
+    // 按住态或识别中都算"亮着"（识别中即使手指不在按钮上也要能看出来）。
+    final lit = widget.held || widget.recording;
     return Semantics(
       button: true,
-      label: context.tr('按住说话'),
+      // 语义标签跟着状态走：读屏用户要能听到"现在点了会发生什么"。
+      label: widget.recording ? context.tr('停止语音输入') : context.tr('语音输入'),
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
+        // 点击 = 开始/结束（主路径，2026-12-12 补：之前只有长按，点它没反应）。
+        onTap: on ? widget.onTap : null,
         onLongPressStart: on ? (_) => widget.onState?.call(true) : null,
         onLongPressEnd: on ? (_) => widget.onState?.call(false) : null,
         onLongPressCancel: on ? () => widget.onState?.call(false) : null,
@@ -362,15 +389,15 @@ class _VoiceButtonState extends State<_VoiceButton> {
           width: widget.held ? 54 : 46,
           height: widget.held ? 54 : 46,
           decoration: BoxDecoration(
-            color: widget.held
+            color: lit
                 ? DshColors.accent
                 : (on ? DshColors.surface : DshColors.surfaceHigh),
             shape: BoxShape.circle,
             border: Border.all(
-              color: widget.held ? DshColors.accent : DshColors.divider,
+              color: lit ? DshColors.accent : DshColors.divider,
               width: 0.8,
             ),
-            boxShadow: widget.held
+            boxShadow: lit
                 ? [
                     BoxShadow(
                       color: DshColors.accent.withValues(alpha: 0.35),
@@ -381,9 +408,10 @@ class _VoiceButtonState extends State<_VoiceButton> {
                 : null,
           ),
           child: Icon(
-            Icons.mic_none,
+            // 识别中换成"正在收音"的实心图标，和"可点"状态区分开。
+            widget.recording ? Icons.mic : Icons.mic_none,
             size: 20,
-            color: widget.held
+            color: lit
                 ? const Color(0xFF06211D)
                 : (on ? DshColors.textDim : DshColors.textFaint),
           ),
