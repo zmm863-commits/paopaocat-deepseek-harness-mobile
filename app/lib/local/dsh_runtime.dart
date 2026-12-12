@@ -102,6 +102,27 @@ class DshHost {
     _installHandler();
   }
 
+  /// 开始录一段语音输入（0.88，本地离线识别用）：返回 WAV 路径，
+  /// 麦克风被占用/权限被拒时返回 null（调用方据此如实提示）。
+  static Future<String?> startVoiceRecord() async {
+    try {
+      return await channel.invokeMethod<String>('startVoiceRecord');
+    } catch (e) {
+      debugPrint('[dsh-host] startVoiceRecord 失败: $e');
+      return null;
+    }
+  }
+
+  /// 停止录音并收尾，返回 WAV 路径（没录到东西返回 null）。
+  static Future<String?> stopVoiceRecord() async {
+    try {
+      return await channel.invokeMethod<String>('stopVoiceRecord');
+    } catch (e) {
+      debugPrint('[dsh-host] stopVoiceRecord 失败: $e');
+      return null;
+    }
+  }
+
   /// 朗读一段文字（0.88，F1）：系统 TTS 直接念，不落文件、不占额度。
   ///
   /// 返回值是**事实**不是异常（与 ttsToFile 同口径）：

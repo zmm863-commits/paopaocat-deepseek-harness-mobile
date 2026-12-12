@@ -1,3 +1,4 @@
+import '../../local/asr_engine.dart';
 import '../../local/diagnostics_log.dart';
 import '../../local/channel_selfcheck.dart';
 import 'dart:async';
@@ -433,7 +434,9 @@ class _SettingsTabState extends State<SettingsTab> {
                     persistOpen: true,
                     title: context.tr('手机权限'),
                     child: _card(
-                        child: _PermissionsSection(settings: widget.appSettings)),
+                        child: _PermissionsSection(
+                            settings: widget.appSettings,
+                            filesDir: widget.runtime.filesDir)),
                   ),
                   const SizedBox(height: 10),
                   // 「屏幕助手」：让 DSH 的 Agent 能看屏幕、点屏幕（2026-10-22）。
@@ -1459,10 +1462,13 @@ class _SettingsTabState extends State<SettingsTab> {
 /// ⚠️ 这一段只讲 **Android 系统权限**，与最下面那行「DSH 沙箱模式」是两件事：
 /// 后者决定 Agent 能用哪些工具，跟手机给不给权限无关。
 class _PermissionsSection extends StatefulWidget {
-  const _PermissionsSection({required this.settings});
+  const _PermissionsSection({required this.settings, required this.filesDir});
 
   /// 用来读写「允许打开的应用」白名单（只有用户能放行，模型无权）。
   final AppSettings settings;
+
+  /// 本地语音识别模型的判定与存放目录（0.88）。
+  final String filesDir;
 
   @override
   State<_PermissionsSection> createState() => _PermissionsSectionState();
@@ -1722,7 +1728,7 @@ class _PermissionsSectionState extends State<_PermissionsSection> {
         // （设备通道 device_bridge、工具箱脚本 open-app.mjs、随包技能
         //   open-phone-app、原生 listLaunchableApps/openApp、以及这里的白名单）。
         // 要恢复：从 git 历史里找 `feat: 打开本机应用` 那一批。
-        const _SpeechCheck(),
+        _SpeechCheck(filesDir: widget.filesDir),
         const SizedBox(height: 12),
         Text(
           context.tr(
@@ -1875,7 +1881,10 @@ class _PermissionsSectionState extends State<_PermissionsSection> {
 // 「本地大模型」页要用同一套观感，复制一份会慢慢跑偏。
 
 class _SpeechCheck extends StatefulWidget {
-  const _SpeechCheck();
+  const _SpeechCheck({required this.filesDir});
+
+  /// 用来判断本地 ASR 模型装没装、以及下载目录（0.88）。
+  final String filesDir;
 
   @override
   State<_SpeechCheck> createState() => _SpeechCheckState();
@@ -1888,6 +1897,107 @@ class _SpeechCheckState extends State<_SpeechCheck> {
   void initState() {
     super.initState();
     _run();
+  }
+
+  /// 语音模型管理（0.88）：下载 / 删除本地识别模型。
+  ///
+  /// 为什么放在设置里也有一份：点麦克风时的弹层是"用的时候才问"，
+  /// 用户想在装之前先下好、或者想删掉省空间，都得有个地方。
+  Future<void> _manageModel() async {
+    final spec = kParaformerZhSmall;
+    final installed = AsrEngine.instance.isInstalled(spec, widget.filesDir);
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(ctx.tr('语音识别模型')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(spec.label,
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 6),
+            _kv(ctx, ctx.tr('体积'), spec.sizeLabel),
+            _kv(ctx, ctx.tr('状态'),
+                installed ? ctx.tr('已下载（离线可用）') : ctx.tr('未下载')),
+            const SizedBox(height: 8),
+            Text(
+              ctx.tr('模型只在本地跑，录音不会上传到任何服务器。'),
+              style: const TextStyle(fontSize: 11.5),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: Text(ctx.tr('关闭'))),
+          if (installed)
+            TextButton(
+              onPressed: () {
+                AsrEngine.instance.removeModel(spec, widget.filesDir);
+                Navigator.of(ctx).pop();
+                setState(() {});
+              },
+              child: Text(ctx.tr('删除模型'), style: TextStyle(color: DshColors.err)),
+            )
+          else
+            FilledButton(
+              onPressed: () async {
+                Navigator.of(ctx).pop();
+                await _downloadModel(spec);
+              },
+              child: Text(ctx.tr('下载 {0}', [spec.sizeLabel])),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _kv(BuildContext ctx, String k, String v) => Padding(
+        padding: const EdgeInsets.only(top: 2),
+        child: Row(children: [
+          SizedBox(
+              width: 56,
+              child: Text(k,
+                  style: TextStyle(fontSize: 12, color: DshColors.textDim))),
+          Expanded(child: Text(v, style: const TextStyle(fontSize: 12))),
+        ]),
+      );
+
+  /// 带进度的下载（与对话页那套同一份引擎实现，只是入口不同）。
+  Future<void> _downloadModel(AsrModelSpec spec) async {
+    final progress = ValueNotifier<double>(0);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: Text(ctx.tr('正在下载语音模型')),
+        content: ValueListenableBuilder<double>(
+          valueListenable: progress,
+          builder: (_, v, __) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              LinearProgressIndicator(value: v),
+              const SizedBox(height: 8),
+              Text('${(v * 100).toStringAsFixed(0)}% · ${spec.sizeLabel}',
+                  style: const TextStyle(fontSize: 12)),
+            ],
+          ),
+        ),
+      ),
+    );
+    final ok = await AsrEngine.instance
+        .download(spec, widget.filesDir, onProgress: (p) => progress.value = p);
+    if (mounted && Navigator.of(context).canPop()) Navigator.of(context).pop();
+    progress.dispose();
+    if (!mounted) return;
+    setState(() {});
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(ok
+            ? context.tr('语音模型已就绪（离线可用）')
+            : context.tr('模型下载失败：{0}',
+                [AsrEngine.instance.lastError ?? ''])),
+        duration: const Duration(seconds: 6)));
   }
 
   Future<void> _run() async {
@@ -1907,16 +2017,18 @@ class _SpeechCheckState extends State<_SpeechCheck> {
     final handlers = i?['intentHandlers'];
     final handlerCount = handlers is int ? handlers : -1;
 
-    final (verdict, color) = switch (i) {
-      null => (context.tr('正在检测…'), DshColors.textFaint),
-      {'error': final e} => (context.tr('检测失败：{0}', [e]), DshColors.err),
-      _ when onDevice => (context.tr('可用 · 设备端离线识别'), DshColors.ok),
-      _ when available || handlerCount > 0 => (
-          context.tr('可用 · 系统识别服务'),
-          DshColors.ok
-        ),
-      _ => (context.tr('这台设备上没有可用的语音识别服务'), DshColors.err),
-    };
+    // 0.88：语音输入改走**本地离线模型**（系统识别服务对第三方 App 不可用，
+    // 见 local/asr_engine.dart 头注释）。所以这里先报本地模型的真实状态，
+    // 系统能力只作为补充说明。
+    final installed = AsrEngine.instance.isInstalled(kParaformerZhSmall, widget.filesDir);
+    final (verdict, color) = installed
+        ? (context.tr('可用 · 本地离线模型（已下载）'), DshColors.ok)
+        : (
+            onDevice || available || handlerCount > 0
+                ? context.tr('需下载本地模型（系统服务对本应用不可用）')
+                : context.tr('需下载本地模型'),
+            DshColors.textDim
+          );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1935,14 +2047,15 @@ class _SpeechCheckState extends State<_SpeechCheck> {
             // （远低于 48dp 的建议值）—— 审计 P1-4。现在补 tooltip（自带语义）+
             // 撑到 44dp 的触控区（图标本身仍 15dp，视觉不变）。
             Tooltip(
-              message: context.tr('重新检测'),
+              message: context.tr('语音模型管理'),
               child: InkWell(
-                onTap: _run,
+                onTap: _manageModel,
                 borderRadius: BorderRadius.circular(DshMetrics.radius(8)),
-                child: SizedBox(
-                  width: 44,
-                  height: 44,
-                  child: Icon(Icons.refresh, size: 15, color: DshColors.textDim),
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Icon(Icons.settings_voice_outlined,
+                      size: 18,
+                      color: installed ? DshColors.accent : DshColors.textDim),
                 ),
               ),
             ),

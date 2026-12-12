@@ -7,6 +7,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../../local/diagnostics_log.dart';
 import '../../local/acp_client.dart';
 import '../../local/android_toolbox.dart';
+import '../../local/asr_engine.dart';
 import '../../local/dsh_runtime.dart';
 import '../../local/local_mcp.dart';
 import '../../local/local_model_server.dart';
@@ -2416,26 +2417,162 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   /// 防呆：识别中按钮变红，且 30 秒自动结束 —— 用户点开就去干别的、
   /// 或者环境太吵一直识别不到，不能让它无限录音。
   void _onMicTap() {
-    if (_speechRunning) {
+    if (_asrRecording) {
       _voiceAutoStop?.cancel();
       _voiceAutoStop = null;
-      unawaited(_stopSpeech());
+      unawaited(_stopAndTranscribe());
       return;
     }
-    _startSpeech();
+    unawaited(_startLocalVoice());
+  }
+
+  /// 本地离线语音：确认模型在 → 开录 → 再点停止后识别。
+  ///
+  /// 为什么不再走系统识别（2026-12-12 设备实测）：这台 Moto/联想中国版的识别服务
+  /// 对第三方 App 不转发请求（`no #startListening has been invoked yet`），
+  /// 起得来但永远拿不到字。改成本地 paraformer 模型后完全离线、不依赖任何服务。
+  Future<void> _startLocalVoice() async {
+    final messenger = ScaffoldMessenger.of(context);
+    final filesDir = widget.runtime.filesDir;
+    if (!AsrEngine.instance.isInstalled(kParaformerZhSmall, filesDir)) {
+      final ok = await _askDownloadAsrModel();
+      if (!ok || !mounted) return;
+    }
+    if (!AsrEngine.instance.ready) {
+      final loaded =
+          await AsrEngine.instance.load(kParaformerZhSmall, filesDir);
+      if (!loaded) {
+        messenger.showSnackBar(SnackBar(
+            content: Text(context.tr('语音模型装载失败：{0}', [
+          AsrEngine.instance.lastError ?? '未知原因'
+        ]))));
+        return;
+      }
+    }
+    final path = await DshHost.startVoiceRecord();
+    if (!mounted) return;
+    if (path == null) {
+      messenger.showSnackBar(
+          SnackBar(content: Text(context.tr('麦克风打不开（可能被别的应用占用，或没给录音权限）'))));
+      return;
+    }
+    setState(() => _asrRecording = true);
+    // 60 秒上限：比系统识别的 30 秒宽一点（离线识别更慢也更宽容）。
     _voiceAutoStop?.cancel();
-    _voiceAutoStop = Timer(const Duration(seconds: 30), () {
-      if (!_speechRunning || !mounted) return;
-      debugPrint('[chat] 语音输入到 30 秒上限，自动结束');
-      unawaited(_stopSpeech());
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(context.tr('语音输入已到 30 秒上限，先按这次听到的内容处理'))),
-      );
+    _voiceAutoStop = Timer(const Duration(seconds: 60), () {
+      if (!_asrRecording || !mounted) return;
+      debugPrint('[chat] 本地语音到 60 秒上限，自动结束');
+      unawaited(_stopAndTranscribe());
     });
   }
 
-  /// 点开麦克风后的 30 秒上限（只用于点击模式；长按模式松手即停）。
+  /// 停止录音 → 识别 → 把结果填进输入框。
+  Future<void> _stopAndTranscribe() async {
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _asrRecording = false);
+    final path = await DshHost.stopVoiceRecord();
+    if (!mounted) return;
+    if (path == null) {
+      messenger.showSnackBar(
+          SnackBar(content: Text(context.tr('这段录音没录到内容，再说一次试试'))));
+      return;
+    }
+    try {
+      final text = await AsrEngine.instance.transcribeWav(path);
+      if (!mounted) return;
+      if (text.trim().isEmpty) {
+        messenger.showSnackBar(SnackBar(
+            content: Text(context.tr('没听清（录到了声音，但没能转成文字），再说一次或直接用文字输入'))));
+        return;
+      }
+      _insertIntoInput(text.trim());
+      messenger.showSnackBar(
+          SnackBar(content: Text(context.tr('已把识别结果填进输入框，确认后点发送'))));
+    } catch (e) {
+      if (!mounted) return;
+      debugPrint('[chat] 本地识别失败：$e');
+      messenger.showSnackBar(
+          SnackBar(content: Text(context.tr('识别失败：{0}', ['$e']))));
+    }
+  }
+
+  /// 模型还没下载时问一次（说清体积与"下过一次以后离线可用"）。
+  Future<bool> _askDownloadAsrModel() async {
+    final spec = kParaformerZhSmall;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(ctx.tr('要下载语音识别模型吗')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(ctx.tr(
+                '语音输入要靠一个离线模型（{0}）把声音转成文字。下载一次后永久可用，之后不联网也能识别。',
+                [spec.sizeLabel])),
+            const SizedBox(height: 8),
+            Text(ctx.tr('这台手机的系统语音识别服务对第三方应用不可用，所以只能走本地模型。'),
+                style: TextStyle(fontSize: 12)),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: Text(ctx.tr('先不下载'))),
+          FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: Text(ctx.tr('下载 {0}', [spec.sizeLabel]))),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return false;
+    return _downloadAsrModelWithProgress(spec);
+  }
+
+  /// 带进度的下载（进度条弹层，不可点掉 —— 中途取消要留半截文件，反而更糟）。
+  Future<bool> _downloadAsrModelWithProgress(AsrModelSpec spec) async {
+    final filesDir = widget.runtime.filesDir;
+    final progress = ValueNotifier<double>(0);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: Text(ctx.tr('正在下载语音模型')),
+        content: ValueListenableBuilder<double>(
+          valueListenable: progress,
+          builder: (_, v, __) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              LinearProgressIndicator(value: v),
+              const SizedBox(height: 8),
+              Text('${(v * 100).toStringAsFixed(0)}%  ·  ${spec.sizeLabel}',
+                  style: TextStyle(fontSize: 12)),
+            ],
+          ),
+        ),
+      ),
+    );
+    final ok = await AsrEngine.instance
+        .download(spec, filesDir, onProgress: (p) => progress.value = p);
+    if (mounted && Navigator.of(context).canPop()) Navigator.of(context).pop();
+    progress.dispose();
+    if (!mounted) return ok;
+    if (!ok) {
+      final err = AsrEngine.instance.lastError ?? '';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(context.tr('模型下载失败：{0}', [err])),
+          duration: const Duration(seconds: 8)));
+    }
+    return ok;
+  }
+
+  /// 点开麦克风后的上限（只用于点击模式；长按模式松手即停）。
   Timer? _voiceAutoStop;
+
+  /// 正在用本地模型录音（0.88）。与 _speechRunning（系统识别）分开记，
+  /// 因为两者的按钮态、超时、失败文案都不同。
+  bool _asrRecording = false;
 
   /// 「按住说话」状态变化。
   ///
@@ -3257,7 +3394,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         canSend: _hasInput,
         voiceHeld: _voiceHeld,
         onVoiceState: _onVoiceState,
-        speechRunning: _speechRunning,
+        speechRunning: _speechRunning || _asrRecording,
         onMicTap: _onMicTap,
         onSend: _send,
         onCancel: _cancel,

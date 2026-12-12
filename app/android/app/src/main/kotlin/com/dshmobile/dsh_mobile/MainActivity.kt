@@ -120,6 +120,7 @@ class MainActivity : FlutterActivity() {
 
         /** 运行时申请麦克风权限的 requestCode（语音输入要用）。 */
         private const val REQ_MIC = 4714
+        private const val REQ_MIC_RECORD = 4717
 
         /** 「保存文件」选择器（导出运行日志）的 requestCode。 */
         private const val REQ_EXPORT = 4715
@@ -172,6 +173,10 @@ class MainActivity : FlutterActivity() {
     /// 0.88：冷启动时从通知 Intent 里取出的会话 id —— Dart 壳层就绪后
     /// 调 takeLaunchSession 取走并清空（一次性语义）。
     private var pendingOpenSessionId: String? = null
+
+    /// 本地语音输入（0.88）：录音器实例 + 等权限的调用方。
+    private val voiceRecorder = VoiceRecorder()
+    private var pendingMicResult: MethodChannel.Result? = null
 
     /// 点通知（App 在后台存活）时走这里：Dart 的 handler 已注册，直接推过去；
     /// 推不动（引擎未就绪/异常）就退回暂存，别让点击丢失。
@@ -991,6 +996,20 @@ class MainActivity : FlutterActivity() {
                             result.success(false)
                         }
                     }
+                    // ── 0.88：本地离线语音输入（录音端）───────────────────
+                    // 录一段 16kHz 单声道 WAV，识别在 Dart 侧用 sherpa-onnx 做
+                    // （见 local/asr_engine.dart）。为什么不用系统识别：见 VoiceRecorder 头注释。
+                    "startVoiceRecord" -> {
+                        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            pendingMicResult = result
+                            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC_RECORD)
+                        } else {
+                            result.success(doStartVoiceRecord())
+                        }
+                    }
+                    "stopVoiceRecord" -> result.success(voiceRecorder.stop())
                     "shareFile" -> shareFileByPath(
                         call.argument<String>("path"),
                         call.argument<String>("subject"),
@@ -1380,6 +1399,18 @@ class MainActivity : FlutterActivity() {
      * 所以两条老路都不通。这是第三条路。
      */
     private fun speechServiceUsable(): Boolean = pickRecognitionService() != null
+
+    /** 开始录音：写到 app 私有 cache 下的固定文件名（每次覆盖，不占空间）。 */
+    private fun doStartVoiceRecord(): String? {
+        // 录音与朗读会抢麦克风/音频焦点：先停掉正在念的回复（对照 DSH Go 的 MicArbiter 思路）。
+        try {
+            tts?.stop()
+        } catch (_: Throwable) {
+        }
+        val f = File(cacheDir, "dsh-voice-input.wav")
+        val ok = voiceRecorder.start(f)
+        return if (ok) f.absolutePath else null
+    }
 
     /**
      * 选一个可用的语音识别服务（[SpeechRecognizer] 的显式绑定目标）。
@@ -1975,6 +2006,19 @@ class MainActivity : FlutterActivity() {
             pendingPermsKeys = null
             Log.i(TAG, "REQ_PERMS 结果 keys=$keys")
             pending?.success(permissionStatus())
+            return
+        }
+        // 本地语音输入（0.88）：录音权限拿到后才真正开录。
+        if (requestCode == REQ_MIC_RECORD) {
+            val pending = pendingMicResult
+            pendingMicResult = null
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                pending?.success(null)
+                return
+            }
+            pending?.success(doStartVoiceRecord())
             return
         }
         if (requestCode != REQ_MIC) return
