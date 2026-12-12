@@ -31,7 +31,7 @@ class _ConstProbe extends StatelessWidget {
 
 void main() {
   group('三张表', () {
-    test('条目数一致，且规模对得上（2233 条界面文案）', () {
+    test('条目数一致，且规模对得上（2236 条界面文案）', () {
       // 994 这个数不是随手写的：2026-10-09 按审计 P0-11/P1-5 清过一轮漂移
       // （补 48 条漏翻 / 删 77 条陈旧 / 修 17 条换行错，三张表各自）。
       // 清理的依据是 `install/i18n/check-tables.mjs` —— 那个脚本以前**不存在**，
@@ -232,7 +232,7 @@ void main() {
       //    ⚠️ 2180 → 2179：0.86 把「外观与语言」组内的二级折叠去掉了；
       //      2179 → 2181：0.87 加了「失败 · 退出码 {0}」与「这条回复中断了…」两条
       //      （用户：「外观点一下，还要再点一下。多套了一层」），那条「外观」标题随之删除。
-      expect(kEnTable.length, 2233);
+      expect(kEnTable.length, 2236);
       expect(kJaTable.length, kEnTable.length);
       expect(kKoTable.length, kEnTable.length);
     });

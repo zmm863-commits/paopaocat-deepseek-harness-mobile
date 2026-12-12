@@ -1,4 +1,7 @@
+import 'package:provider/provider.dart';
 import '../../local/asr_engine.dart';
+import '../../state/bridge_state.dart';
+import '../../storage/credentials_store.dart';
 import '../../local/diagnostics_log.dart';
 import '../../local/channel_selfcheck.dart';
 import 'dart:async';
@@ -9,6 +12,7 @@ import 'package:material_ui/material_ui.dart';
 import '../widgets/dsh_panel.dart';
 import '../widgets/computer_access_panel.dart';
 import 'backup_page.dart';
+import '../pair_page.dart';
 import '../widgets/wechat_qr_block.dart';
 
 
@@ -508,6 +512,54 @@ class _SettingsTabState extends State<SettingsTab> {
                 title: context.tr('移动桌面平台'),
                 children: <Widget>[
                   _card(child: ComputerAccessPanel(runtime: widget.runtime, settings: widget.appSettings)),
+                ],
+              ),
+              const SizedBox(height: 10),
+              // 「远程连接（扫码配对）」（0.88 新增功能 · C1/C2）。
+              //
+              // 为什么需要这个入口：配对能力本来**只有扫二维码这一条路**
+              // —— 扫 `dsh-mobile://pair` 深链会唤起配对页，但用户在手机上
+              // 根本找不到"从哪儿进配对"。功能在、入口不在，等于没有。
+              // 这里补一个常驻入口：进来就是配对页，手填也能用。
+              DshGroupSection(
+                persistOpen: true,
+                title: context.tr('远程连接'),
+                children: <Widget>[
+                  _card(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          context.tr(
+                              '让这台手机连上电脑上的桥：电脑运行 pair-phone.cmd 出二维码，手机相机扫一下就能填好；也可以点下面手动填。'),
+                          style: TextStyle(
+                              color: DshColors.textDim,
+                              fontSize: 12,
+                              height: 1.5),
+                        ),
+                        const SizedBox(height: 10),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: OutlinedButton.icon(
+                            onPressed: () {
+                              Navigator.of(context).push(
+                                MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      ChangeNotifierProvider<BridgeState>(
+                                    create: (_) =>
+                                        BridgeState(CredentialsStore()),
+                                    child: const PairPage(),
+                                  ),
+                                ),
+                              );
+                            },
+                            icon: const Icon(Icons.qr_code_scanner, size: 16),
+                            label: Text(context.tr('打开配对页')),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ],
               ),
               const SizedBox(height: 10),
