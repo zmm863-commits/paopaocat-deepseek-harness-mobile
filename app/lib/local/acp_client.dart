@@ -453,6 +453,13 @@ class AcpClient {
     }).whenComplete(() => watchdog?.cancel());
   }
 
+  /// 0.89：initialize 回来的「这一轮模型能不能直接吃图片」。
+  ///
+  /// 服务端（`dsh-acp`）在 initialize 时算一次：当前 route 的模型声明了
+  /// `inputModalities` 含 `image` 才是 true。**只有 true 才发 image block** ——
+  /// 否则服务端会以 `model "..." does not declare image input` 拒掉整条消息。
+  bool imagePromptsEnabled = false;
+
   Future<void> _initialize() async {
     final res = await request('initialize', {
       'protocolVersion': 1,
@@ -468,8 +475,15 @@ class AcpClient {
       throw StateError('ACP initialize 失败：${(error as Map)['message']}');
     }
     final result = Map<String, dynamic>.from(res['result'] as Map? ?? const {});
-    onLog
-        ?.call('[acp] initialize ok, agent=${jsonEncode(result['agentInfo'])}');
+    final caps = result['agentCapabilities'];
+    if (caps is Map) {
+      final promptCaps = caps['promptCapabilities'];
+      if (promptCaps is Map && promptCaps['image'] is bool) {
+        imagePromptsEnabled = promptCaps['image'] as bool;
+      }
+    }
+    onLog?.call(
+        '[acp] initialize ok, agent=${jsonEncode(result['agentInfo'])} imagePrompts=$imagePromptsEnabled');
   }
 
   /// 新建会话，返回 sessionId。
@@ -627,14 +641,31 @@ class AcpClient {
   /// 它的职责只是"防止真的无限挂着"。
   static const Duration promptHardTimeout = Duration(minutes: 30);
 
-  Future<String?> prompt(String sessionId, String text) async {
+  /// 发一条 prompt。
+  ///
+  /// [images] 是每张图的 `(mimeType, base64)`（0.89）：非空时按 ACP 的
+  /// image content block 顺序拼在文本之后。**调用方必须先看
+  /// [imagePromptsEnabled]** —— 模型不接受图片时服务端会整条拒绝。
+  /// base64 必须是规范形式（无换行），见 `dsh-acp` 的 `decodeImage`。
+  Future<String?> prompt(
+    String sessionId,
+    String text, {
+    List<Map<String, String>> images = const <Map<String, String>>[],
+  }) async {
+    final blocks = <Map<String, dynamic>>[
+      {'type': 'text', 'text': text},
+      for (final img in images)
+        {
+          'type': 'image',
+          'mimeType': img['mimeType'],
+          'data': img['data'],
+        },
+    ];
     final res = await request(
       'session/prompt',
       {
         'sessionId': sessionId,
-        'prompt': [
-          {'type': 'text', 'text': text},
-        ],
+        'prompt': blocks,
       },
       timeout: promptHardTimeout,
       idleTimeout: promptIdleTimeout,

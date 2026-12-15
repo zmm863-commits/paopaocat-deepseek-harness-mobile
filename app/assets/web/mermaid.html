@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <style>
+    html, body { margin: 0; padding: 0; background: transparent; }
+    #d { width: 100%; padding: 10px; box-sizing: border-box; }
+    #d svg { width: 100%; height: auto; }
+    #err { color: #c62828; font: 13px sans-serif; white-space: pre-wrap; padding: 12px; }
+  </style>
+  <script src="mermaid.min.js"></script>
+</head>
+<body>
+  <div id="d"></div>
+  <div id="err"></div>
+  <script>
+    mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });
+    window.renderMermaid = async function (code) {
+      var d = document.getElementById('d');
+      var e = document.getElementById('err');
+      e.textContent = '';
+      d.innerHTML = '';
+      try {
+        var r = await mermaid.render('m' + Date.now(), code);
+        d.innerHTML = r.svg;
+        return true;
+      } catch (err) {
+        e.textContent = 'mermaid 渲染失败：' + (err && err.message ? err.message : err);
+        return false;
+      }
+    };
+    window.setDark = function (dark) {
+      try {
+        mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: dark ? 'dark' : 'default' });
+      } catch (e) {}
+    };
+  </script>
+</body>
+</html>

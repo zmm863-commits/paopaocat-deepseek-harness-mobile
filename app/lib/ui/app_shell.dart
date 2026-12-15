@@ -76,13 +76,19 @@ class AppShell extends StatefulWidget {
   State<AppShell> createState() => _AppShellState();
 }
 
-class _AppShellState extends State<AppShell> {
+class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   /// 当前底部 Tab。
   ///
   /// ⚠️ 初始值不再是 0：真机反馈「用相机/相册取图回来会跳回首页」——
   /// 不管那是 Activity 被重建还是别的，**把"上次停在哪一页"存下来**都能让用户
   /// 回到原处。恢复在 [initState] 里做（那时才有 widget.appSettings）。
   int _index = 0;
+
+  /// 0.89（B1）：锁屏遮罩是否在（设置里开启「启动时验证」后才会有）。
+  bool _locked = false;
+
+  /// 已经为本次前台做过验证（防止反复弹）。
+  bool _checkedThisForeground = false;
 
   /// 页面控制器：底部标签切换时的**翻页动画**靠它。
   ///
@@ -305,6 +311,17 @@ class _AppShellState extends State<AppShell> {
     DshHost.takePairUri().then((uri) {
       if (uri != null && uri.isNotEmpty) _openPairFromUri(uri);
     });
+    // 0.89（B1）：开了「启动时验证」→ 先把界面盖住，等用户过系统锁屏。
+    WidgetsBinding.instance.addObserver(this);
+    if (widget.appSettings.biometricLock) {
+      _locked = true;
+      unawaited(_verifyBiometric());
+    }
+    // 0.89（B2）：桌面快捷方式（新会话 / 演示会话）。
+    DshHost.bindShortcut(_onShortcut);
+    DshHost.takeShortcut().then((act) {
+      if (act != null && act.isNotEmpty) _onShortcut(act);
+    });
     DshHost.takeLaunchSession().then((id) {
       if (id != null && id.isNotEmpty) _openSessionFromNotify(id);
     });
@@ -318,6 +335,55 @@ class _AppShellState extends State<AppShell> {
   /// 两条路：冷启动用 takePairUri 拉一次，App 已在前台靠 onPairUri 推送。
   /// 打不开配对页（比如当前在别的 Tab）也照样 push —— 配对是独立页面，
   /// 从哪儿进来都应该能到。
+  Future<void> _verifyBiometric() async {
+    final ok = await DshHost.biometricVerify();
+    if (!mounted) return;
+    if (ok) {
+      setState(() => _locked = false);
+    } else {
+      // 没通过：保持遮罩，让用户再试一次（或允许点击重试）。
+      setState(() => _locked = true);
+    }
+  }
+
+  /// 0.89（B1）：回到前台时（切 App 回来）也要求验证一次。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.resumed) {
+      if (widget.appSettings.biometricLock && _checkedThisForeground) {
+        setState(() => _locked = true);
+        unawaited(_verifyBiometric());
+      }
+      _checkedThisForeground = true;
+    }
+  }
+
+  /// 桌面快捷方式（0.89，B2）：new → 新会话；demo → 演示会话。
+  void _onShortcut(String action) {
+    debugPrint('[dsh-nav] 快捷方式 → $action');
+    if (action == 'demo') {
+      _openDemoSession();
+    } else if (action == 'new') {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ChatPage(
+            runtime: _runtime,
+            models: widget.models,
+            sessions: _liveSessions,
+            onOpenSettings: widget.onOpenSettings,
+            workspacePath: _ws.current.path,
+            workspaceLabel: _workspaceLabelFor(_ws.current.path),
+            anysearchEnabled: widget.appSettings.anysearchEnabled,
+            thinkingMode: widget.appSettings.thinkingModeId,
+            onModelChanged: widget.onModelChanged,
+            onOpenWorkspaces: _openWorkspace,
+          ),
+        ),
+      );
+    }
+  }
+
   void _openPairFromUri(String uri) {
     debugPrint('[dsh-nav] 扫码配对 → 打开配对页');
     // ⚠️ 真机踩坑（2026-12-12）：PairPage 用 `context.watch<BridgeState>()`，
@@ -362,6 +428,8 @@ class _AppShellState extends State<AppShell> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
     // 摘掉原生回调：State 销毁后原生不该再调到一个已经失效的对象。
     DshHost.onSystemBack = null;
     _pageController.dispose();
@@ -851,7 +919,9 @@ class _AppShellState extends State<AppShell> {
       ),
     ];
 
-    return PopScope(
+    return Stack(
+      children: <Widget>[
+        PopScope(
       // 这条 PopScope 是**兜底**：原生那条路（OnBackInvokedCallback）在真机上是
       // 确定会走到的（见 MainActivity），但万一某台设备/某个版本上框架这条路更快，
       // 也让它走同一套判断，别出现"两套行为不一样"。
@@ -941,6 +1011,38 @@ class _AppShellState extends State<AppShell> {
           ],
         ),
       ),
+        ),
+        // 0.89（B1）：锁屏遮罩（盖住整个壳层）。
+        if (_locked)
+          Positioned.fill(
+            child: Container(
+              color: DshColors.bg,
+              alignment: Alignment.center,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(Icons.lock_outline,
+                      size: 36, color: DshColors.textDim),
+                  const SizedBox(height: 12),
+                  Text(context.tr('需要验证身份'),
+                      style: TextStyle(
+                          color: DshColors.text,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  Text(context.tr('点下面的按钮，用系统锁屏（PIN / 图案 / 指纹 / 人脸）解锁'),
+                      style: TextStyle(
+                          color: DshColors.textDim, fontSize: 12)),
+                  const SizedBox(height: 14),
+                  FilledButton(
+                    onPressed: _verifyBiometric,
+                    child: Text(context.tr('验证')),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

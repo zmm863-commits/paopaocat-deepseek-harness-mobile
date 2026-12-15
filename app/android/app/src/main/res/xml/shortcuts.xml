@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 0.89（B2）：长按图标出来的快捷方式。两个入口：
+     新会话 / 看一遍它怎么干活（演示会话）。-->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new_chat"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_new_chat"
+        android:shortcutLongLabel="@string/shortcut_new_chat">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="dsh-mobile://shortcut/new" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="demo"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_demo"
+        android:shortcutLongLabel="@string/shortcut_demo">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="dsh-mobile://shortcut/demo" />
+    </shortcut>
+</shortcuts>

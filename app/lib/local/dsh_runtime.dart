@@ -75,6 +75,13 @@ class DshHost {
           return null;
         // 0.88：点「会话完成」通知、App 在后台存活时，原生直接把会话 id 推过来。
         // 壳层注册 [bindOpenSession] 后路由到对应会话。
+        case 'shortcut':
+          final act = call.arguments as String? ?? '';
+          if (act.isNotEmpty) {
+            debugPrint('[dsh-host] 快捷方式：$act');
+            onShortcut?.call(act);
+          }
+          return null;
         case 'pairUri':
           final uri = call.arguments as String? ?? '';
           if (uri.isNotEmpty) {
@@ -107,6 +114,43 @@ class DshHost {
   static void bindOpenSession(void Function(String sessionId) callback) {
     onOpenSession = callback;
     _installHandler();
+  }
+
+  /// 0.89（B1）：这台设备有没有可用的系统锁屏凭据。
+  static Future<bool> biometricAvailable() async {
+    try {
+      return await channel.invokeMethod<bool>('biometricAvailable') ?? false;
+    } catch (e) {
+      debugPrint('[dsh-host] biometricAvailable 失败: $e');
+      return false;
+    }
+  }
+
+  /// 0.89（B1）：拉起系统锁屏验证。返回是否通过（true = 通过了）。
+  static Future<bool> biometricVerify() async {
+    try {
+      return await channel.invokeMethod<bool>('biometricVerify') ?? false;
+    } catch (e) {
+      debugPrint('[dsh-host] biometricVerify 失败: $e');
+      return false;
+    }
+  }
+
+  /// 桌面快捷方式（0.89，B2）：'new' 或 'demo'（冷启动拉取一次）。
+  static Future<String?> takeShortcut() async {
+    try {
+      return await channel.invokeMethod<String>('takeShortcut');
+    } catch (e) {
+      debugPrint('[dsh-host] takeShortcut 失败: $e');
+      return null;
+    }
+  }
+
+  /// App 活着时点快捷方式（宿主 → Dart）。
+  static void Function(String action)? onShortcut;
+
+  static void bindShortcut(void Function(String action) callback) {
+    onShortcut = callback;
   }
 
   /// 扫码配对（0.88，C2）：扫到的 `dsh-mobile://pair?...` URI（冷启动拉取一次）。

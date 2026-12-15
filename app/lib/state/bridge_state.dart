@@ -130,6 +130,14 @@ class BridgeState extends ChangeNotifier {
         fingerprint: fingerprint,
         relayUrl: relayUrl,
       );
+      // 0.89（C2）：配对成功就把这条连接记住（下次换电脑不用再抄地址）。
+      await store.rememberEndpoint(SavedEndpoint(
+        host: host,
+        port: port,
+        useTls: useTls,
+        fingerprint: fingerprint,
+        relayUrl: relayUrl,
+      ));
       await store.saveDevice(
         deviceId: res['deviceId'] as String,
         deviceToken: res['deviceToken'] as String,

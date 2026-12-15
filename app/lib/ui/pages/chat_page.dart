@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart' show PlatformException;
@@ -16,6 +18,8 @@ import '../../local/rotate_log.dart';
 import '../../local/session_failure_store.dart';
 import '../../local/session_transcript.dart';
 import '../../data/anysearch.dart';
+import '../../local/custom_mcp.dart';
+import '../../local/workspace_checkpoint.dart';
 import '../../data/api_error_text.dart';
 import '../../data/configured_models.dart';
 import '../../data/artifact_store.dart';
@@ -148,6 +152,15 @@ class ChatPage extends StatefulWidget {
 
 class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   final _input = TextEditingController();
+
+  /// 0.89：待随这一条消息发出去的图片（本地路径）。
+  /// 只有当前模型声明支持看图（`acp.imagePromptsEnabled`）时才走这条路；
+  /// 不支持时退回旧行为：看图代理转文字 + 把路径插进输入框。
+  final List<String> _pendingImages = <String>[];
+
+  /// 0.89（C3）：上下文占用（来自 ACP `usage_update`）；没收到就是 null。
+  int? _ctxUsed;
+  int? _ctxSize;
 
   /// 打开左侧会话抽屉用的 Scaffold 句柄。
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
@@ -596,6 +609,21 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         debugPrint('[chat] 本地 MCP 挂不上（不致命，会话照开）：$e');
         DiagnosticsLog.add('dsh-chat', '本地 MCP 挂载异常（会话照开）：$e');
       }
+    }
+
+    // 0.89（C1）：用户自己加的 MCP（设置 → MCP 服务器）。
+    // 逐个带上；**挂不上不致命** —— 运行时对 MCP 是 failOnStartupError，
+    // 一个坏 MCP 会让整个会话开不起来，所以这里只加结构合法的。
+    try {
+      final custom = await CustomMcpStore(
+              '${widget.runtime.nodeHome}/mcp_servers.json')
+          .load();
+      for (final c in custom) {
+        if (!isValidCustomMcp(c.name, c.url)) continue;
+        servers.add(c.toAcp());
+      }
+    } catch (e) {
+      debugPrint('[chat] 读自定义 MCP 失败（不致命）：$e');
     }
 
     if (!widget.anysearchEnabled) return servers;
@@ -1268,6 +1296,19 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         _flushPendingText();
         _onToolResult(update);
         break;
+      // 0.89（C3）：上下文占用。DSH 只在拿到 usage + capacity 事实时才推这一条，
+      // 里面是 `used`（上下文里已有多少 token）与 `size`（contextWindow）。
+      // 它是**占用**不是账单 —— 界面就只说「上下文占用」，不冒充 token 用量。
+      case 'usage_update':
+        final used = (update['used'] as num?)?.toInt();
+        final size = (update['size'] as num?)?.toInt();
+        if (used != null && size != null && size > 0) {
+          setState(() {
+            _ctxUsed = used;
+            _ctxSize = size;
+          });
+        }
+        break;
       default:
         // 其它结构事件（plan / usage / snapshot…）同理：先落盘再交给上层。
         _flushPendingText();
@@ -1690,6 +1731,18 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     AcpPermissionRequest req,
     ({String? title, String? body})? detail,
   ) {
+    // 0.89（B3）：App 不在前台时来了一条权限请求 —— 弹窗用户看不见，
+    // 这一轮会一直卡着。发一条通知告诉他"要你确认一步"，点通知会回到这个会话。
+    if (!_appVisible) {
+      final what = (req.toolTitle ?? detail?.title ?? '').trim();
+      unawaited(DshHost.notifySessionDone(
+        title: context.tr('需要你确认一步'),
+        body: what.isEmpty
+            ? context.tr('会话在等你批准一个操作，点开处理')
+            : context.tr('会话在等你批准：{0}', [what]),
+        tag: _sessionId ?? '',
+      ));
+    }
     final kindLabel = _permissionKindLabel(req.toolKind);
     final shown = detail?.body;
     showDialog<void>(
@@ -2008,11 +2061,32 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       if (!mounted) return;
     }
 
+    // 0.89：把待发送图片编成 ACP image block（规范 base64，无换行）。
+    // 只在模型声明支持看图时才有值 —— 否则这些路径早就被转成文字插进输入框了。
+    final List<Map<String, String>> imageBlocks = <Map<String, String>>[];
+    final List<String> sentImages = <String>[];
+    if (acp.imagePromptsEnabled && _pendingImages.isNotEmpty) {
+      for (final path in _pendingImages) {
+        try {
+          final bytes = await File(path).readAsBytes();
+          imageBlocks.add(<String, String>{
+            'mimeType': _mimeOfPath(path),
+            'data': base64Encode(bytes),
+          });
+          sentImages.add(path);
+        } catch (e) {
+          debugPrint('[chat] 读图失败，跳过：$path ($e)');
+        }
+      }
+    }
+
     _input.clear();
+    _pendingImages.clear();
     // 记下这一轮的开始时刻 —— 顶栏据此显示「已等 M:SS」（审计 P1-1）。
     // 计时器不在这里管：由 [_ElapsedLabel] 自己持有，免得每秒重建整页。
     setState(() {
-      _messages.add(ChatMsg(text: text, role: ChatRole.user));
+      _messages.add(ChatMsg(
+          text: text, role: ChatRole.user, images: List<String>.of(sentImages)));
       _turnStartedAt = DateTime.now();
       _running = true;
       // 同步到会话句柄：这样即使本页被 pop 掉，壳层（首页）也知道它还在跑。
@@ -2030,6 +2104,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     // 用户消息之后的边界：重试前要把它之后的东西清掉（半截助手输出不能留）。
     final cleanTo = _messages.length;
 
+    // 0.89（A5）：这一轮开始前给工作区拍一张快照（异步、不阻塞发送）。
+    // 路径按会话 id 分目录 —— 每轮一张，保留最近 5 张。
+    unawaited(_takeCheckpoint());
     debugPrint('[chat] prompt: $text');
     // 本轮开始：输出字符数清零（下面 _onTextChunk 会累加）。
     _turnCharsOut = 0;
@@ -2038,7 +2115,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     Object? lastError;
     for (var attempt = 1; attempt <= 2; attempt++) {
       try {
-        final stopReason = await acp.prompt(sessionId, text);
+        final stopReason =
+            await acp.prompt(sessionId, text, images: imageBlocks);
         debugPrint('[chat] stopReason=$stopReason（第 $attempt 次尝试成功）');
         lastError = null;
         // 这一轮结束了，顺手更新"轮换池本次用哪个成员"（不是轮换池时自己会清空）。
@@ -2408,6 +2486,238 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
   }
 
+  WorkspaceCheckpoint _checkpointer() => WorkspaceCheckpoint(
+        workspaceDir: _cwd,
+        rootDir:
+            '${widget.runtime.filesDir}/checkpoints/${_sessionId ?? _resumeId ?? 'draft'}',
+      );
+
+  Future<void> _takeCheckpoint() async {
+    try {
+      await _checkpointer().snapshot();
+    } catch (e) {
+      debugPrint('[chat] 快照失败（不致命）：$e');
+    }
+  }
+
+  /// 0.89（A5）：回滚工作区到最近一张快照（= 这一轮开始前的状态）。
+  Future<void> _rollbackWorkspace() async {
+    final cp = _checkpointer();
+    final list = cp.list();
+    if (list.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(context.tr('还没有快照：发一条消息之后就会有'))));
+      }
+      return;
+    }
+    final target = list.first;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(context.tr('回滚工作区？')),
+        content: Text(context.tr(
+            '会把工作区里（快照里有的）那些文件恢复到这张快照时的样子。'
+            '**不会删掉**快照之后新出现的文件——多出来的那些要自己看。')),
+        actions: <Widget>[
+          TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: Text(context.tr('取消'))),
+          TextButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: Text(context.tr('回滚'))),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final n = await WorkspaceCheckpoint.restore(target.path, _cwd);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(context.tr('已恢复 {0} 个文件', ['$n']))));
+    }
+  }
+
+  /// 0.89（D2）：把当前会话导出成一份 Markdown，走系统分享。
+  ///
+  /// 导的是**界面上能看到的这些**（用户/助手/工具卡/思考不导出）——
+  /// 不碰磁盘上的完整转录（那是 jsonl，里面还有内部事件）。
+  Future<void> _exportSession() async {
+    final messenger = ScaffoldMessenger.of(context);
+    final buf = StringBuffer();
+    final title = _displayTitle;
+    buf.writeln('# $title');
+    buf.writeln();
+    buf.writeln('- 导出时间：${DateTime.now().toIso8601String()}');
+    buf.writeln('- 会话：${_sessionId ?? '（未建立）'}');
+    buf.writeln();
+    for (final m in _messages) {
+      if (m.role == ChatRole.thought) continue;
+      switch (m.role) {
+        case ChatRole.user:
+          buf.writeln('**用户**：\n\n${m.text}\n');
+          break;
+        case ChatRole.assistant:
+          buf.writeln('**助手**：\n\n${m.text}\n');
+          break;
+        case ChatRole.tool:
+          buf.writeln('**工具 `${m.toolTitle ?? 'tool'}`**'
+              '（${m.toolStatus ?? '进行中'}）');
+          if ((m.toolCommand ?? '').trim().isNotEmpty) {
+            buf.writeln('\n```\n${m.toolCommand!.trim()}\n```');
+          }
+          buf.writeln();
+          break;
+        case ChatRole.note:
+          buf.writeln('> ${m.text}');
+          break;
+        default:
+          break;
+      }
+    }
+    try {
+      final dir = Directory('${widget.runtime.filesDir}/share');
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      final safe = title.replaceAll(RegExp(r'[^0-9A-Za-z\u4e00-\u9fa5_-]'), '_');
+      final name = 'session-${safe.isEmpty ? 'export' : safe}-'
+          '${DateTime.now().millisecondsSinceEpoch}.md';
+      final file = File('${dir.path}/$name');
+      await file.writeAsString(buf.toString());
+      debugPrint('[chat] 导出会话 → ${file.path}（${buf.length} 字符）');
+      await DshHost.shareFile(file.path, subject: title);
+    } catch (e) {
+      debugPrint('[chat] 导出失败：$e');
+      messenger.showSnackBar(
+          SnackBar(content: Text(context.tr('导出失败：{0}', ['$e']))));
+    }
+  }
+
+  /// 0.89：会话里的子智能体工具卡。
+  ///
+  /// 怎么认：DSH 的子智能体在会话里就是一次普通工具调用（工具名 `subagent`），
+  /// ACP 会给它一张工具卡 —— 没有单独的"子智能体事件"可以订。
+  /// 所以从工具卡的标题 / 命令里认 `subagent` 这几个字，**不猜、不编**：
+  /// 认不出的不是子智能体。
+  List<ChatMsg> _subagentCards() {
+    return _messages.where((m) {
+      if (m.role != ChatRole.tool) return false;
+      final t = '${m.toolTitle ?? ''} ${m.toolCommand ?? ''}'.toLowerCase();
+      return t.contains('subagent');
+    }).toList();
+  }
+
+  /// 子智能体面板：列出这次会话里每个子智能体 + 状态 + 输入摘要。
+  ///
+  /// 能做的只有两件事：看、以及在整轮还在跑时停下这一轮（`session/cancel`）。
+  /// **单独打断某一个子智能体做不到** —— 那要 `interrupt_agent` 工具，而工具只能
+  /// 由模型自己调，App 没有直接调它的通道。面板里如实写明，不做一个点不动的按钮。
+  void _openSubagentPanel() {
+    final cards = _subagentCards();
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text(
+                context.tr('子智能体（{0}）', [cards.length]),
+                style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: DshColors.text),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                context.tr('想单独打断某一个：在输入框里说一句让它停（或点上面的「停止」结束这一轮）。'),
+                style: TextStyle(color: DshColors.textDim, fontSize: 11.5),
+              ),
+              const SizedBox(height: 10),
+              Flexible(
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: cards.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 8),
+                  itemBuilder: (_, i) {
+                    final m = cards[i];
+                    final running = m.toolStatus == 'in_progress' ||
+                        m.toolStatus == null;
+                    final failed = m.toolStatus == 'failed';
+                    final status = running
+                        ? context.tr('运行中')
+                        : failed
+                            ? context.tr('失败')
+                            : context.tr('已完成');
+                    return Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: DshColors.surface,
+                        borderRadius:
+                            BorderRadius.circular(DshMetrics.radius(10)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              Icon(
+                                running
+                                    ? Icons.autorenew
+                                    : failed
+                                        ? Icons.error_outline
+                                        : Icons.check_circle_outline,
+                                size: 15,
+                                color: running
+                                    ? DshColors.accent
+                                    : failed
+                                        ? DshColors.err
+                                        : DshColors.ok,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  m.toolTitle?.trim().isNotEmpty == true
+                                      ? m.toolTitle!
+                                      : 'subagent',
+                                  style: TextStyle(
+                                      color: DshColors.text,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w500),
+                                ),
+                              ),
+                              Text(status,
+                                  style: TextStyle(
+                                      color: DshColors.textDim,
+                                      fontSize: 11.5)),
+                            ],
+                          ),
+                          if ((m.toolCommand ?? '').trim().isNotEmpty) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              m.toolCommand!.trim(),
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  color: DshColors.textDim,
+                                  fontSize: 11.5,
+                                  height: 1.4),
+                            ),
+                          ],
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   /// 点麦克风：开始 / 结束语音输入（2026-12-12 用户实测「点击没有反应」）。
   ///
   /// 与 [_onVoiceState]（长按按住说话）的分工：
@@ -2731,6 +3041,16 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         return;
       }
       final isFile = kind == 'file';
+      // 0.89：当前模型声明了看图能力 → 直接把图片作为 image block 发出去
+      // （不再转文字）。不支持才落回下面的看图代理老路。
+      final acp = _acp;
+      if (!isFile && kind != 'media' && (acp?.imagePromptsEnabled ?? false)) {
+        setState(() => _pendingImages.add(path));
+        messenger.showSnackBar(
+            SnackBar(content: Text(context.tr('已加入 1 张图片，点发送一起发出去'))));
+        debugPrint('[chat] attach($kind) -> pending image $path');
+        return;
+      }
       // 意见②：图片/视频先过一遍内置「看图代理」，把画面转成文字。
       // 手机上多半没有视觉模型 —— 只丢一个路径给文本模型，它只会回"我看不到图"。
       String? vision;
@@ -2816,6 +3136,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             workspaceLabel: widget.workspaceLabel,
             artifactCount: _artifacts.length,
             onOpenArtifacts: _openArtifacts,
+            subagentCount: _subagentCards().length,
+            onOpenSubagents: _openSubagentPanel,
             onOpenSessions: () => _scaffoldKey.currentState?.openDrawer(),
           ),
           Expanded(child: _buildBody()),
@@ -3289,6 +3611,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     if (t == null) return const <ChatMsg>[];
     return <ChatMsg>[
       for (final m in t.messages)
+        if (!(m.isUser && m.text.trimLeft().startsWith('Current runtime context')))
         ChatMsg(
           text: m.text,
           // `notice` 走 assistant（再带 failed）—— 与实时失败同一种气泡样式：
@@ -3366,6 +3689,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       workspaceLabel: widget.workspaceLabel,
       live: live,
       loadHistory: widget.sessionListFor,
+      onExport: _exportSession,
+      onRollback: _rollbackWorkspace,
+      // 0.89：正文搜索 —— 按会话 id 读转录（解码 zstd 走 node），拼成文本。
+      loadTranscript: (id) async {
+        final t = await loadSessionTranscript(
+            runtime: widget.runtime, sessionId: id, maxMessages: 300);
+        if (t == null) return null;
+        return t.messages.map((m) => m.text).join('\n');
+      },
       onNewChat: () {
         final f = widget.onNewChat;
         if (f != null) {
@@ -3388,6 +3720,74 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     );
   }
 
+  /// 按扩展名猜图片 mime（服务端只认 png/jpeg/webp/gif 四种）。
+  static String _mimeOfPath(String path) {
+    final p = path.toLowerCase();
+    if (p.endsWith('.png')) return 'image/png';
+    if (p.endsWith('.webp')) return 'image/webp';
+    if (p.endsWith('.gif')) return 'image/gif';
+    return 'image/jpeg';
+  }
+
+  /// 待发送图片的缩略条（0.89）：显示在输入框上方，可逐张删掉。
+  Widget _pendingImagesBar() {
+    if (_pendingImages.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: <Widget>[
+          for (final path in _pendingImages)
+            Stack(
+              clipBehavior: Clip.none,
+              children: <Widget>[
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(DshMetrics.radius(8)),
+                  child: Image.file(
+                    File(path),
+                    width: 52,
+                    height: 52,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Container(
+                      width: 52,
+                      height: 52,
+                      color: DshColors.surface,
+                      alignment: Alignment.center,
+                      child: Icon(Icons.broken_image_outlined,
+                          size: 18, color: DshColors.textFaint),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: -6,
+                  top: -6,
+                  child: Semantics(
+                    button: true,
+                    label: context.tr('移除这张图片'),
+                    child: InkWell(
+                      onTap: () =>
+                          setState(() => _pendingImages.remove(path)),
+                      child: Container(
+                        width: 20,
+                        height: 20,
+                        decoration: BoxDecoration(
+                          color: DshColors.textDim,
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(Icons.close,
+                            size: 13, color: Colors.white),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildInputBox(double screenH) {
     return Container(
       color: Colors.transparent,
@@ -3400,7 +3800,30 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         DshMetrics.pagePad,
         (screenH * 0.005).clamp(3, 9),
       ),
-      child: InputBar(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          _pendingImagesBar(),
+          if (_ctxUsed != null && _ctxSize != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  Icon(Icons.memory, size: 12, color: DshColors.textFaint),
+                  const SizedBox(width: 4),
+                  Text(
+                    context.tr('上下文占用 {0} / {1} token', [
+                      '$_ctxUsed',
+                      '$_ctxSize',
+                    ]),
+                    style:
+                        TextStyle(color: DshColors.textFaint, fontSize: 10.5),
+                  ),
+                ],
+              ),
+            ),
+          InputBar(
         controller: _input,
         hintText: context.tr('说点什么'),
         modelName: widget.models.selectedName,
@@ -3418,6 +3841,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         onSendLongPress: _running ? _openSendModeMenu : null,
         onTapModel: _openModelSheet,
         onTapAttach: () => setState(() => _showAttachMenu = !_showAttachMenu),
+          ),
+        ],
       ),
     );
   }
@@ -3445,6 +3870,8 @@ class ChatTopBar extends StatelessWidget {
     required this.onOpenArtifacts,
     this.workspaceLabel,
     this.onOpenSessions,
+    this.subagentCount = 0,
+    this.onOpenSubagents,
   });
 
   final String title;
@@ -3461,6 +3888,10 @@ class ChatTopBar extends StatelessWidget {
   final String? workspaceLabel;
   final int artifactCount;
   final VoidCallback onOpenArtifacts;
+
+  /// 0.89：会话里出现过的子智能体工具卡数量。0 时不显示入口。
+  final int subagentCount;
+  final VoidCallback? onOpenSubagents;
 
   /// 顶栏右侧文字按钮的统一紧凑样式。
   ///
@@ -3573,6 +4004,16 @@ class ChatTopBar extends StatelessWidget {
                   style: const TextStyle(fontSize: 12),
                 ),
               ),
+              // 0.89：子智能体面板入口（会话里出现过子智能体工具卡才显示）。
+              if (subagentCount > 0 && onOpenSubagents != null)
+                TextButton(
+                  onPressed: onOpenSubagents,
+                  style: _actionStyle,
+                  child: Text(
+                    context.tr('子智能体 {0}', [subagentCount]),
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
               // 右上角：工作区入口（原来是齿轮 = 进「模型设置」）。
               // 「模型设置」没有丢：底部导航有「设置」Tab，会话页的错误提示条
               // 里也留着「去设置」。

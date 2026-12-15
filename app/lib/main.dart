@@ -388,7 +388,10 @@ class _DshMobileAppState extends State<DshMobileApp> {
                     scanlines: DshMetrics.pixelStyle,
                     scanlineColor: DshColors.line,
                   ),
-                  child ?? const SizedBox.shrink(),
+                  // 0.89（B4）：横屏时内容限宽居中（见 _LandscapeFrame 的说明）。
+                  child == null
+                      ? const SizedBox.shrink()
+                      : _LandscapeFrame(child: child),
                 ],
               ),
             ),
@@ -396,6 +399,30 @@ class _DshMobileAppState extends State<DshMobileApp> {
           ),
         );
       },
+    );
+  }
+}
+
+/// 0.89（B4）：横屏适配 —— 宽度 > 高度时，内容限宽 820dp 居中。
+///
+/// 为什么是"限宽"而不是重排：这个 App 的布局按 dp 手排（顶栏、输入区、卡片高度
+/// 都写死了），横屏真重排＝每一页都要一套新尺寸，风险大。限宽居中解决的是
+/// 横屏时**一行文字拉得太长**这个最实际的问题；两侧露出来的就是背景层
+/// （页面自己的底色是透明的，不会出现白边）。
+class _LandscapeFrame extends StatelessWidget {
+  const _LandscapeFrame({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    if (size.width <= size.height) return child;
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 820),
+        child: child,
+      ),
     );
   }
 }

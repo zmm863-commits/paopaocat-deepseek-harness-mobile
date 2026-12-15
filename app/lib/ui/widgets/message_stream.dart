@@ -1,4 +1,5 @@
 import 'dart:async' show Timer, unawaited;
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -33,10 +34,15 @@ class ChatMsg {
     this.toolOutput,
     this.startedAt,
     this.endedAt,
+    this.images = const <String>[],
   });
 
   String text;
   final ChatRole role;
+
+  /// 这一轮随消息发出去的图片（本地路径，0.89）。
+  /// 只用于在用户气泡里显示缩略图 —— 发送时图像内容已经作为 image block 走了 ACP。
+  final List<String> images;
   final bool failed;
 
   /// 这条回答**没有写完**（断线 / 两次重试都失败时，把中断前已显示的部分放回来）。
@@ -434,6 +440,34 @@ class _UserBubbleState extends State<_UserBubble> {
           // 0.86 补上「节选复制」：菜单里点「选择文字」→ [_selecting] 置 true →
           // 这里换成可选区，长按拖选部分文字、再用系统的「复制」；点「完成」退回。
           // 两套能力都在，且同一时刻只有一套参与手势竞争。
+          if (widget.msg.images.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 7),
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: <Widget>[
+                  for (final path in widget.msg.images)
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(DshMetrics.radius(8)),
+                      child: Image.file(
+                        File(path),
+                        width: 68,
+                        height: 68,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => Container(
+                          width: 68,
+                          height: 68,
+                          color: DshColors.surface,
+                          alignment: Alignment.center,
+                          child: Icon(Icons.broken_image_outlined,
+                              size: 20, color: DshColors.textFaint),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
           if (_selecting)
             _SelectableBody(
               text: text,
@@ -1345,7 +1379,12 @@ CardSpec toolCardSpec(ChatMsg msg, BuildContext context) {
       if (command != null && command.isNotEmpty)
         CardField(value: command, kind: CardFieldKind.mono),
       if (outputText != null && outputText.isNotEmpty)
-        CardField(value: outputText, kind: CardFieldKind.mono),
+        CardField(
+          value: outputText,
+          kind: looksLikeDiff(outputText)
+              ? CardFieldKind.diff
+              : CardFieldKind.mono,
+        ),
       // ── 管道提示（0.88，2026-12-12）────────────────────────────
       // shell 的管道只报**末命令**的退出码：`ls /不存在 | wc -l` 退出码是 0，
       // 上游的报错只躺在 stderr 里 —— 卡片显示「已完成」，和真实情况有偏差。
@@ -1365,6 +1404,23 @@ CardSpec toolCardSpec(ChatMsg msg, BuildContext context) {
         ),
     ],
   );
+}
+
+/// 输出看起来是不是 unified diff（0.89）。
+///
+/// 判据（保守，认不出就退回等宽文本，不误上色）：
+///   * 有 `@@` 分节行；或
+///   * 同时有 `--- ` 与 `+++ ` 两行（文件头）。
+bool looksLikeDiff(String text) {
+  var hasHunk = false;
+  var hasMinus = false;
+  var hasPlus = false;
+  for (final l in text.split('\n')) {
+    if (l.startsWith('@@')) hasHunk = true;
+    if (l.startsWith('--- ')) hasMinus = true;
+    if (l.startsWith('+++ ')) hasPlus = true;
+  }
+  return hasHunk || (hasMinus && hasPlus);
 }
 
 /// 命令里是否含**管道**（单个 `|`；`||` 是逻辑或，不算）。

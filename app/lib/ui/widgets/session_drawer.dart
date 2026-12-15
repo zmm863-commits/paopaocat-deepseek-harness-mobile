@@ -28,6 +28,9 @@ class SessionDrawer extends StatefulWidget {
     this.live = const <DrawerSession>[],
     this.loadHistory,
     this.workspaceLabel,
+    this.loadTranscript,
+    this.onExport,
+    this.onRollback,
   });
 
   /// 新建一个会话。
@@ -50,6 +53,19 @@ class SessionDrawer extends StatefulWidget {
 
   /// 抽屉副标题里显示的当前工作区名。
   final String? workspaceLabel;
+
+  /// 0.89：按会话 id 读全文（会话正文）。
+  ///
+  /// 为什么不让抽屉自己去读：读会话记录要解码 zstd（走 node），
+  /// 需要 DshRuntime —— 那是页面层的东西，抽屉只负责展示。
+  /// 为 null 时只搜标题，不显示「搜正文」按钮。
+  final Future<String?> Function(String sessionId)? loadTranscript;
+
+  /// 0.89（D2）：导出当前会话（Markdown + 分享）。为 null 时不显示按钮。
+  final VoidCallback? onExport;
+
+  /// 0.89（A5）：回滚工作区到最近一张快照。为 null 时不显示按钮。
+  final VoidCallback? onRollback;
 
   @override
   State<SessionDrawer> createState() => _SessionDrawerState();
@@ -85,6 +101,42 @@ class _SessionDrawerState extends State<SessionDrawer> {
   bool _loading = false;
   String? _error;
 
+  /// 0.89：搜索框里的字（空 = 不搜）。
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  /// 正文命中的会话 id（搜过才有值；null = 还没搜过）。
+  Set<String>? _bodyHits;
+  bool _searchingBody = false;
+  String _query = '';
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  /// 在已载入的会话**正文**里找（上限 30 条，避免一次把几百条全解码）。
+  Future<void> _searchInBody() async {
+    final loader = widget.loadTranscript;
+    final q = _query.trim();
+    if (loader == null || q.isEmpty) return;
+    setState(() => _searchingBody = true);
+    final hits = <String>{};
+    for (final s in _history.take(30)) {
+      try {
+        final text = await loader(s.id);
+        if (text != null && text.toLowerCase().contains(q.toLowerCase())) {
+          hits.add(s.id);
+        }
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    setState(() {
+      _bodyHits = hits;
+      _searchingBody = false;
+    });
+  }
+
   @override
   void initState() {
     super.initState();
@@ -117,7 +169,17 @@ class _SessionDrawerState extends State<SessionDrawer> {
   @override
   Widget build(BuildContext context) {
     final liveIds = {for (final s in widget.live) s.sessionId};
-    final history = _history.where((s) => !liveIds.contains(s.id)).toList();
+    var history = _history.where((s) => !liveIds.contains(s.id)).toList();
+    // 0.89：搜索框过滤。标题命中、或正文命中（搜过之后才知道）。
+    final q = _query.trim().toLowerCase();
+    var liveShown = widget.live;
+    if (q.isNotEmpty) {
+      bool hit(String? title, String id) =>
+          (title ?? '').toLowerCase().contains(q) ||
+          (_bodyHits?.contains(id) ?? false);
+      liveShown = widget.live.where((s) => hit(s.title, s.sessionId)).toList();
+      history = history.where((s) => hit(s.title, s.id)).toList();
+    }
 
     return Drawer(
       backgroundColor: DshColors.bg,
@@ -128,13 +190,85 @@ class _SessionDrawerState extends State<SessionDrawer> {
           children: [
             _header(context),
             Divider(height: 1, color: DshColors.divider),
+            // 0.89：会话搜索。标题即时过滤；正文命中要点一下才扫（解码有成本）。
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+              child: TextField(
+                controller: _searchCtrl,
+                onChanged: (v) => setState(() {
+                  _query = v;
+                  _bodyHits = null;
+                }),
+                style: TextStyle(color: DshColors.text, fontSize: 13),
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: context.tr('搜索会话标题'),
+                  hintStyle: TextStyle(color: DshColors.textFaint, fontSize: 12.5),
+                  prefixIcon: Icon(Icons.search, size: 18, color: DshColors.textDim),
+                  suffixIcon: _query.isEmpty
+                      ? null
+                      : IconButton(
+                          icon: Icon(Icons.close,
+                              size: 16, color: DshColors.textDim),
+                          onPressed: () {
+                            _searchCtrl.clear();
+                            setState(() {
+                              _query = '';
+                              _bodyHits = null;
+                            });
+                          },
+                        ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
+                    borderSide: BorderSide(color: DshColors.line, width: 0.8),
+                  ),
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                ),
+              ),
+            ),
+            if (q.isNotEmpty && widget.loadTranscript != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 0, 14, 4),
+                child: Row(
+                  children: <Widget>[
+                    if (_searchingBody)
+                      SizedBox(
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(strokeWidth: 1.6),
+                      )
+                    else
+                      Text(
+                        _bodyHits == null
+                            ? ''
+                            : context.tr('正文命中 {0} 条', [
+                                '${_bodyHits!.length}'
+                              ]),
+                        style:
+                            TextStyle(color: DshColors.textDim, fontSize: 11.5),
+                      ),
+                    const Spacer(),
+                    TextButton(
+                      onPressed: _searchingBody ? null : _searchInBody,
+                      child: Text(
+                        _bodyHits == null
+                            ? context.tr('也搜正文')
+                            : context.tr('重搜正文'),
+                        style: TextStyle(
+                            color: DshColors.accent, fontSize: 11.5),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             Expanded(
               child: ListView(
                 padding: const EdgeInsets.symmetric(vertical: 6),
                 children: [
-                  if (widget.live.isNotEmpty) ...[
+                  if (liveShown.isNotEmpty) ...[
                     _sectionTitle(context, context.tr('正在进行的会话')),
-                    for (final s in widget.live)
+                    for (final s in liveShown)
                       _row(
                         context,
                         title: s.title,
@@ -163,7 +297,10 @@ class _SessionDrawerState extends State<SessionDrawer> {
                   else if (history.isEmpty)
                     Padding(
                       padding: const EdgeInsets.all(16),
-                      child: Text(context.tr('还没有别的会话'),
+                      child: Text(
+                        q.isNotEmpty
+                            ? context.tr('没有匹配「{0}」的会话', [_query.trim()])
+                            : context.tr('还没有别的会话'),
                           style: TextStyle(
                               color: DshColors.textDim, fontSize: 12.5)),
                     )
@@ -312,8 +449,35 @@ class _SessionDrawerState extends State<SessionDrawer> {
   Widget _footer(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
-      child: Row(
-        children: [
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          if (widget.onExport != null)
+            SizedBox(
+              width: double.infinity,
+              child: TextButton.icon(
+                onPressed: () {
+                  Navigator.of(context).maybePop();
+                  widget.onExport!();
+                },
+                icon: const Icon(Icons.ios_share, size: 16),
+                label: Text(context.tr('导出本会话（Markdown）')),
+              ),
+            ),
+          if (widget.onRollback != null)
+            SizedBox(
+              width: double.infinity,
+              child: TextButton.icon(
+                onPressed: () {
+                  Navigator.of(context).maybePop();
+                  widget.onRollback!();
+                },
+                icon: const Icon(Icons.restore, size: 16),
+                label: Text(context.tr('回滚工作区到上一轮')),
+              ),
+            ),
+          Row(
+            children: [
           Expanded(
             child: TextButton.icon(
               onPressed: () {
@@ -333,6 +497,8 @@ class _SessionDrawerState extends State<SessionDrawer> {
               icon: const Icon(Icons.home_outlined, size: 17),
               label: Text(context.tr('回首页')),
             ),
+          ),
+            ],
           ),
         ],
       ),

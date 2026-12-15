@@ -47,6 +47,12 @@ class RichImageSegment extends RichSegment {
   final String path;
 }
 
+/// 0.89（D1）：mermaid 图表段。`code` 是围栏里的源码（原样，可复制）。
+class RichMermaidSegment extends RichSegment {
+  const RichMermaidSegment(this.code);
+  final String code;
+}
+
 final RegExp _imagePattern = RegExp(r'!\[([^\]]*)\]\(([^)]+)\)');
 
 /// 单行是否是表格分隔行：单元格全是 `---` / `:---` / `---:` / `:---:`。
@@ -138,6 +144,24 @@ List<RichSegment> parseRichSegments(String text, {String? cwd}) {
 
   var i = 0;
   while (i < lines.length) {
+    // ── 0.89（D1）：mermaid 图表（```mermaid 围栏）──
+    if (lines[i].trim() == '```mermaid') {
+      var j = i + 1;
+      while (j < lines.length && lines[j].trim() != '```') {
+        j++;
+      }
+      if (j < lines.length) {
+        final code = lines.sublist(i + 1, j).join('\n').trim();
+        if (code.isNotEmpty) {
+          flushText();
+          out.add(RichMermaidSegment(code));
+          i = j + 1;
+          continue;
+        }
+      }
+      // 没找到闭合围栏 → 按文本显示（不吞内容）。
+    }
+
     // ── 图片行 ──
     final img = _matchWholeLineImage(lines[i]);
     if (img != null) {

@@ -13,6 +13,8 @@ import '../widgets/dsh_panel.dart';
 import '../widgets/computer_access_panel.dart';
 import 'backup_page.dart';
 import '../pair_page.dart';
+import 'usage_page.dart';
+import 'mcp_page.dart';
 import '../widgets/wechat_qr_block.dart';
 
 
@@ -311,7 +313,31 @@ class _SettingsTabState extends State<SettingsTab> {
                 ],
               ),
               const SizedBox(height: 10),
+                            // 0.89（C1）：MCP 服务器管理。
               DshGroupSection(
+                persistOpen: false,
+                title: context.tr('MCP 服务器'),
+                children: <Widget>[
+                  _card(
+                    child: _aboutTile(
+                      icon: Icons.extension_outlined,
+                      title: context.tr('管理 MCP 服务器'),
+                      note: context.tr('自定义 Streamable HTTP MCP（改完开新会话生效）'),
+                      onTap: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => McpPage(
+                              path: '${widget.runtime.nodeHome}/mcp_servers.json',
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+DshGroupSection(
                 persistOpen: true,
                 title: context.tr('AI 能力'),
                 children: <Widget>[
@@ -428,6 +454,34 @@ class _SettingsTabState extends State<SettingsTab> {
                 persistOpen: true,
                 title: context.tr('应用'),
                 children: <Widget>[
+                  // 0.89（B1）：启动时用系统锁屏验证。
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(context.tr('启动时验证身份'),
+                                  style: const TextStyle(fontSize: 13)),
+                              const SizedBox(height: 2),
+                              Text(
+                                  context.tr('用系统锁屏（PIN / 图案 / 指纹 / 人脸）盖住 App，打开和切回来都要验证'),
+                                  style: TextStyle(
+                                      color: DshColors.textDim, fontSize: 11)),
+                            ],
+                          ),
+                        ),
+                        Switch(
+                          value: widget.appSettings.biometricLock,
+                          onChanged: (v) =>
+                              widget.appSettings.setBiometricLock(v),
+                        ),
+                      ],
+                    ),
+                  ),
+
                   DshCollapsibleSection(
                     persistOpen: true,
                     title: context.tr('插件'),
@@ -556,6 +610,21 @@ class _SettingsTabState extends State<SettingsTab> {
                             icon: const Icon(Icons.qr_code_scanner, size: 16),
                             label: Text(context.tr('打开配对页')),
                           ),
+                        ),
+                        // 0.89（C2）：已保存的连接（多台电脑/多个入口）。
+                        const SizedBox(height: 10),
+                        SavedEndpointsList(
+                          onPick: (ep) {
+                            Navigator.of(context).push(
+                              MaterialPageRoute<void>(
+                                builder: (_) =>
+                                    ChangeNotifierProvider<BridgeState>(
+                                  create: (_) => BridgeState(CredentialsStore()),
+                                  child: PairPage(initialUri: _uriOf(ep).toString()),
+                                ),
+                              ),
+                            );
+                          },
                         ),
                       ],
                     ),
@@ -1178,6 +1247,22 @@ class _SettingsTabState extends State<SettingsTab> {
           title: context.tr('更新说明'),
           note: context.tr('每个版本改了什么（当前 v{0}）', [kAppVersion]),
           onTap: () => _openReleaseNotes(context),
+        ),
+        const SizedBox(height: 10),
+        // 0.89（C3）：用量统计（按模型 / 按天）。
+        _aboutTile(
+          icon: Icons.show_chart,
+          title: context.tr('用量统计'),
+          note: context.tr('请求次数与字符数（按模型 / 按天）'),
+          onTap: () {
+            Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => UsagePage(
+                  path: '${runtime.nodeHome}/usage.json',
+                ),
+              ),
+            );
+          },
         ),
         const SizedBox(height: 10),
         // 「运行日志」入口（用户原话：设置页加个按钮生成日志，方便看运行中哪里出错）。
@@ -2910,3 +2995,103 @@ class _ZenChannelBlockState extends State<_ZenChannelBlock> {
   }
 }
 
+
+/// 把一条保存的连接拼回 `dsh-mobile://pair?...`（复用配对页的解析）。
+Uri _uriOf(SavedEndpoint ep) {
+  return Uri(
+    scheme: 'dsh-mobile',
+    host: 'pair',
+    queryParameters: <String, String>{
+      'host': ep.host,
+      'port': '${ep.port}',
+      'code': '',
+      'protocol': ep.useTls ? 'wss' : 'ws',
+      if ((ep.fingerprint ?? '').isNotEmpty) 'fp': ep.fingerprint!,
+      if ((ep.relayUrl ?? '').isNotEmpty) 'relay': ep.relayUrl!,
+      'v': '1',
+    },
+  );
+}
+
+/// 已保存的连接列表（0.89，C2）。
+///
+/// 为什么是"点一下就用它重连"而不是直接切：每条连接的设备凭据存在
+/// 系统安全区里只有一份（一个 App 实例一个设备身份），换一台桥就是重新配对。
+/// 所以这个列表的作用是**把地址和指纹记住，省得再抄一遍** —— 点一下
+/// 打开配对页并自动填好，配对码还是要填。
+class SavedEndpointsList extends StatefulWidget {
+  const SavedEndpointsList({super.key, required this.onPick});
+
+  final void Function(SavedEndpoint ep) onPick;
+
+  @override
+  State<SavedEndpointsList> createState() => _SavedEndpointsListState();
+}
+
+class _SavedEndpointsListState extends State<SavedEndpointsList> {
+  List<SavedEndpoint>? _items;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final list = await CredentialsStore().endpoints();
+    if (!mounted) return;
+    setState(() => _items = list);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = _items ?? const <SavedEndpoint>[];
+    if (items.isEmpty) {
+      return Text(
+        context.tr('还没有保存过连接。配对成功一次，这里会记住地址。'),
+        style: TextStyle(color: DshColors.textDim, fontSize: 11.5),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text(context.tr('已保存的连接'),
+            style: TextStyle(color: DshColors.textDim, fontSize: 11.5)),
+        const SizedBox(height: 6),
+        for (final ep in items)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    ep.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        color: DshColors.text,
+                        fontSize: 12,
+                        fontFamily: 'monospace'),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => widget.onPick(ep),
+                  child: Text(context.tr('用这个'),
+                      style: TextStyle(color: DshColors.accent, fontSize: 11.5)),
+                ),
+                TextButton(
+                  onPressed: () async {
+                    await CredentialsStore().forgetEndpoint(ep);
+                    await _load();
+                  },
+                  child: Text(context.tr('删掉'),
+                      style:
+                          TextStyle(color: DshColors.textDim, fontSize: 11.5)),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}

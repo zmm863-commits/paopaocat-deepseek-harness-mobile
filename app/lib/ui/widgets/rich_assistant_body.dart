@@ -18,7 +18,9 @@ import '../../data/artifact_opener.dart';
 import '../../data/artifacts.dart';
 
 import '../theme/dsh_tokens.dart';
+import '../../i18n/dsh_i18n.dart';
 import 'rich_segments.dart';
+import '../pages/mermaid_page.dart';
 
 /// AI 正文（非「选择文字」模式时使用）。
 class RichAssistantBody extends StatelessWidget {
@@ -68,7 +70,66 @@ class RichAssistantBody extends StatelessWidget {
           padding: EdgeInsets.only(top: top),
           child: _InlineImage(alt: alt, path: path, cwd: cwd),
         ),
+      // 0.89（D1）：mermaid 图表 —— 一张可点的卡，点开全屏渲染。
+      RichMermaidSegment(:final code) => Padding(
+          padding: EdgeInsets.only(top: top),
+          child: _MermaidCard(code: code),
+        ),
     };
+  }
+}
+
+/// mermaid 图表卡（0.89，D1）：只放一个入口，真正的渲染在 [MermaidPage]。
+///
+/// 为什么不内联：一条会话里可能有多张图，每张都起一个 WebView 太重。
+class _MermaidCard extends StatelessWidget {
+  const _MermaidCard({required this.code});
+
+  final String code;
+
+  @override
+  Widget build(BuildContext context) {
+    final lines = code.split('\n').length;
+    return Material(
+      color: DshColors.surface,
+      borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
+        onTap: () {
+          Navigator.of(context).push(
+            MaterialPageRoute<void>(
+                builder: (_) => MermaidPage(code: code)),
+          );
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: <Widget>[
+              Icon(Icons.account_tree_outlined,
+                  size: 18, color: DshColors.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(context.tr('Mermaid 图表'),
+                        style: TextStyle(
+                            color: DshColors.text,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500)),
+                    const SizedBox(height: 2),
+                    Text('$lines 行 · 点开查看',
+                        style: TextStyle(
+                            color: DshColors.textDim, fontSize: 11)),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right, size: 18, color: DshColors.textFaint),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
 

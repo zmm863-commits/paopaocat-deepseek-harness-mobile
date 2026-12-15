@@ -183,6 +183,11 @@ for (const line of text.split('\n')) {
         //    文本对不上（chat_page 的 _mergedMessages 按「角色+正文」去重，对不上就会
         //    把同一句话显示两遍）。所以这类内容整条丢掉。
         if (c.text.trimStart().indexOf('<system-reminder>') === 0) continue;
+        // 0.89（E1）：DSH 把「runtime context」也写成一条独立的 user/message
+        // （开头是 `Current runtime context. This snapshot supersedes earlier...`）。
+        // 它不是用户说的话 —— 回放成第一条用户气泡会让人以为谁替我发了这段。
+        // 当前真实会话文件里见过这种记录，所以整条丢掉。
+        if (c.text.trimStart().indexOf('Current runtime context') === 0) continue;
         onlyReminders = false;
         parts.push(c.text);
       }

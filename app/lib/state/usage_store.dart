@@ -62,6 +62,17 @@ class UsageStore {
 
   final Map<String, UsageRecord> _byRoute = <String, UsageRecord>{};
 
+  /// 0.89（C3）：按天计数 —— 日期 `yyyy-MM-dd` → 请求数 / 输入字符 / 输出字符。
+  ///
+  /// 为什么单独一份：`_byRoute` 是「总共」口径，回答不了"今天用了多少"。
+  /// 这里只记 App 自己数得准的：**请求次数 + 字符数**。token 与费用不写 ——
+  /// ACP 只推上下文占用（`usage_update` 的 used/size），不推 token 账单；
+  /// 各家价格也各不相同，硬凑一个数就是编的。
+  final Map<String, List<int>> _byDay = <String, List<int>>{};
+
+  /// 按天记录（日期升序，最近在最后）。
+  Map<String, List<int>> get byDay => Map<String, List<int>>.unmodifiable(_byDay);
+
   bool _loaded = false;
 
   Map<String, UsageRecord> get all =>
@@ -84,6 +95,18 @@ class UsageStore {
                   UsageRecord.fromJson(Map<String, dynamic>.from(v));
             }
           });
+          final days = raw['byDay'];
+          if (days is Map) {
+            days.forEach((k, v) {
+              if (v is List && v.length >= 3) {
+                _byDay['$k'] = <int>[
+                  (v[0] as num?)?.toInt() ?? 0,
+                  (v[1] as num?)?.toInt() ?? 0,
+                  (v[2] as num?)?.toInt() ?? 0,
+                ];
+              }
+            });
+          }
         }
       }
     } catch (e) {
@@ -109,6 +132,14 @@ class UsageStore {
     rec.charsIn += charsIn < 0 ? 0 : charsIn;
     rec.charsOut += charsOut < 0 ? 0 : charsOut;
     rec.lastAt = DateTime.now();
+    final now = DateTime.now();
+    final key = '${now.year.toString().padLeft(4, '0')}-'
+        '${now.month.toString().padLeft(2, '0')}-'
+        '${now.day.toString().padLeft(2, '0')}';
+    final day = _byDay.putIfAbsent(key, () => <int>[0, 0, 0]);
+    day[0] += 1;
+    day[1] += charsIn < 0 ? 0 : charsIn;
+    day[2] += charsOut < 0 ? 0 : charsOut;
     await save();
   }
 
@@ -119,6 +150,7 @@ class UsageStore {
       await writeStringAtomic(File(path), jsonEncode(<String, dynamic>{
         'version': 1,
         'routes': _byRoute.map((k, v) => MapEntry(k, v.toJson())),
+        'byDay': _byDay,
       }));
     } catch (e) {
       debugPrint('[dsh-usage] 写用量失败（不影响使用）：$e');

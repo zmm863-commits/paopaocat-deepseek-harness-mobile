@@ -41,6 +41,10 @@ enum CardFieldKind {
 
   /// 极小字的脚注（如调用 ID）。
   caption,
+
+  /// unified diff（0.89）：`+` 行绿、`-` 行红、`@@` 分节。
+  /// 只有内容**确实是** diff 才用这一档（见 `looksLikeDiff`）。
+  diff,
 }
 
 /// 卡片里的一个字段。

@@ -1,7 +1,7 @@
 name: dsh_mobile
 description: "DSH Mobile —— 远程使用电脑上的 DSH Agent（会话、流式消息、工具卡片、命令审批）"
 publish_to: 'none'
-version: 0.0.88+259
+version: 0.0.89+260
 
 environment:
   sdk: ^3.0.0
@@ -63,6 +63,9 @@ flutter:
     # **与桌面启动器图标同源**（同一张图 + 圆角）。用户 2026-10-03 要求把原来的
     # 白猫素材全部换成这张图，所以旧资源 paopaocat_mascot.png 已删除。
     - assets/images/
+    # 0.89（D1）：mermaid 渲染（图表）用；只这一个文件（约 3.3MB）
+    - assets/web/mermaid.min.js
+    - assets/web/mermaid.html
     # 随包工具箱：App 启动时由 `local/android_toolbox.dart` 复制到私有目录，
     # 再由 node 调用。**源码就在这里**（不是内嵌成 Dart 字符串），
     # 好处是能在电脑上用 node 直接跑、先验证过再发版。

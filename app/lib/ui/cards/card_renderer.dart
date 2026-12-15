@@ -20,6 +20,7 @@ library;
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/dsh_tokens.dart';
+import '../../i18n/dsh_i18n.dart';
 import 'card_schema.dart';
 
 /// 卡片类型的"档位"：只决定图标与默认状态色。
@@ -250,6 +251,8 @@ class CardRenderer extends StatelessWidget {
         );
       case CardFieldKind.mono:
         return f.boxed ? _monoBox(context, f) : _monoText(context, f);
+      case CardFieldKind.diff:
+        return _diffBox(context, f);
       case CardFieldKind.text:
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -269,6 +272,61 @@ class CardRenderer extends StatelessWidget {
           ],
         );
     }
+  }
+
+
+  /// unified diff 渲染（0.89）。
+  ///
+  /// 只做**显示**：不改内容、不折叠上下文行（diff 越完整越好核对）。
+  /// 认不出的行原样显示成上下文行 —— 宁可少上色，不可吞行。
+  Widget _diffBox(BuildContext context, CardField f) {
+    final lines = (f.value ?? '').split('\n');
+    var added = 0, removed = 0;
+    for (final l in lines) {
+      if (l.startsWith('+') && !l.startsWith('+++')) added++;
+      if (l.startsWith('-') && !l.startsWith('---')) removed++;
+    }
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: DshColors.surface,
+        borderRadius: BorderRadius.circular(DshMetrics.radius(8)),
+        border: Border.all(color: DshColors.line, width: 0.8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Text(
+              context.tr('+{0} 行  -{1} 行', ['$added', '$removed']),
+              style: TextStyle(color: DshColors.textDim, fontSize: 10.5),
+            ),
+          ),
+          for (final l in lines)
+            Container(
+              width: double.infinity,
+              color: l.startsWith('+') && !l.startsWith('+++')
+                  ? DshColors.ok.withValues(alpha: 0.12)
+                  : l.startsWith('-') && !l.startsWith('---')
+                      ? DshColors.err.withValues(alpha: 0.12)
+                      : null,
+              child: Text(
+                l.isEmpty ? ' ' : l,
+                style: TextStyle(
+                  color: l.startsWith('@@')
+                      ? DshColors.accent
+                      : DshColors.text,
+                  fontFamily: 'monospace',
+                  fontSize: 11.5,
+                  height: 1.45,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   /// 等宽内容（带边框的那一版：对话框里的"要执行的内容"）。
