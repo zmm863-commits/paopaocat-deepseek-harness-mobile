@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../local/dsh_runtime.dart';
 import '../state/bridge_state.dart';
 
 import '../i18n/dsh_i18n.dart';
@@ -147,9 +148,19 @@ class _PairPageState extends State<PairPage> {
         children: [
           Text(
             context.tr(
-                '在电脑上双击 dsh-mobile 目录里的：\n\n  start-bridge.cmd      （启用 TLS，推荐）\n  start-bridge-ws.cmd   （明文，仅私有网络）\n  pair-phone.cmd        （生成配对码）\n'),
+                '电脑上先解开「dsh-mobile-bridge」包（发布页里单独下载），双击里面的：\n\n  start-bridge.cmd      （启用 TLS，推荐）\n  start-bridge-ws.cmd   （明文，仅私有网络）\n  pair-phone.cmd        （生成配对码）\n'),
             style: const TextStyle(
                 fontFamily: 'monospace', fontSize: 12, height: 1.5),
+          ),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () => DshHost.openUrl(
+                  'https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/latest'),
+              icon: const Icon(Icons.download_outlined, size: 16),
+              label: Text(context.tr('下载电脑端程序（dsh-mobile-bridge.zip）')),
+            ),
           ),
           const SizedBox(height: 20),
           TextField(

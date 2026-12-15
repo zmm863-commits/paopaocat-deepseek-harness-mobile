@@ -116,26 +116,6 @@ class DshHost {
     _installHandler();
   }
 
-  /// 0.89（B1）：这台设备有没有可用的系统锁屏凭据。
-  static Future<bool> biometricAvailable() async {
-    try {
-      return await channel.invokeMethod<bool>('biometricAvailable') ?? false;
-    } catch (e) {
-      debugPrint('[dsh-host] biometricAvailable 失败: $e');
-      return false;
-    }
-  }
-
-  /// 0.89（B1）：拉起系统锁屏验证。返回是否通过（true = 通过了）。
-  static Future<bool> biometricVerify() async {
-    try {
-      return await channel.invokeMethod<bool>('biometricVerify') ?? false;
-    } catch (e) {
-      debugPrint('[dsh-host] biometricVerify 失败: $e');
-      return false;
-    }
-  }
-
   /// 桌面快捷方式（0.89，B2）：'new' 或 'demo'（冷启动拉取一次）。
   static Future<String?> takeShortcut() async {
     try {

@@ -86,9 +86,6 @@ class AppSettings extends ChangeNotifier {
   /// 关掉就是"会话不带联网搜索工具"。
   static const String _kAnysearchEnabled = 'dsh_anysearch_enabled';
 
-  /// 0.89（B1）：启动/回到前台时要求系统锁屏验证。默认关。
-  static const String _kBiometricLock = 'dsh_biometric_lock';
-
   /// 「后台运行」（2026-11-02 用户要求）：**默认开**。
   ///
   /// 控制一个常驻前台服务（`WebBridgeService`），让 App 切后台/熄屏后不被系统
@@ -193,8 +190,6 @@ class AppSettings extends ChangeNotifier {
 
   /// 「会话里能联网搜索」是否开启（见 [_kAnysearchEnabled]）。**默认开**。
   bool _anysearchEnabled = true;
-
-  bool _biometricLock = false;
 
   /// 「会话里提供子智能体工具」是否开启（见 [_kSubagentEnabled]）。**默认开**。
   bool _subagentEnabled = true;
@@ -329,9 +324,6 @@ class AppSettings extends ChangeNotifier {
 
   /// 「会话里能联网搜索」（AnySearch）是否开启 —— **默认 true**，见 [_kAnysearchEnabled]。
   bool get anysearchEnabled => _anysearchEnabled;
-
-  /// 0.89（B1）：打开 App 时要不要先过系统锁屏验证。
-  bool get biometricLock => _biometricLock;
 
   /// 「会话里提供子智能体工具」是否开启 —— **默认 true**，见 [_kSubagentEnabled]。
   bool get subagentEnabled => _subagentEnabled;
@@ -511,7 +503,6 @@ class AppSettings extends ChangeNotifier {
       _polliEnabled = prefs.getBool(_kPolliEnabled) ?? true;
       // 同上：默认开（匿名可用，不用填任何东西）。
       _anysearchEnabled = prefs.getBool(_kAnysearchEnabled) ?? true;
-      _biometricLock = prefs.getBool(_kBiometricLock) ?? false;
       // 后台运行默认开 —— 装完就有效，不用用户先去设置里找开关。
       _backgroundKeepAlive = prefs.getBool(_kBackgroundKeepAlive) ?? true;
       // 出厂就是提供子智能体的，所以默认 true。
@@ -708,19 +699,6 @@ class AppSettings extends ChangeNotifier {
       await prefs.setBool(_kPhoneAgentEnabled, v);
     } catch (e) {
       debugPrint('[dsh-settings] 保存屏幕助手开关失败：$e');
-    }
-  }
-
-  /// 0.89（B1）：开/关「打开 App 时过系统锁屏验证」。
-  Future<void> setBiometricLock(bool v) async {
-    if (v == _biometricLock) return;
-    _biometricLock = v;
-    notifyListeners();
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(_kBiometricLock, v);
-    } catch (e) {
-      debugPrint('[dsh-app-settings] 保存生物识别开关失败：$e');
     }
   }
 

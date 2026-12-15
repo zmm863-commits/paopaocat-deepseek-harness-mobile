@@ -454,34 +454,6 @@ DshGroupSection(
                 persistOpen: true,
                 title: context.tr('应用'),
                 children: <Widget>[
-                  // 0.89（B1）：启动时用系统锁屏验证。
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Row(
-                      children: <Widget>[
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Text(context.tr('启动时验证身份'),
-                                  style: const TextStyle(fontSize: 13)),
-                              const SizedBox(height: 2),
-                              Text(
-                                  context.tr('用系统锁屏（PIN / 图案 / 指纹 / 人脸）盖住 App，打开和切回来都要验证'),
-                                  style: TextStyle(
-                                      color: DshColors.textDim, fontSize: 11)),
-                            ],
-                          ),
-                        ),
-                        Switch(
-                          value: widget.appSettings.biometricLock,
-                          onChanged: (v) =>
-                              widget.appSettings.setBiometricLock(v),
-                        ),
-                      ],
-                    ),
-                  ),
-
                   DshCollapsibleSection(
                     persistOpen: true,
                     title: context.tr('插件'),
@@ -585,11 +557,21 @@ DshGroupSection(
                       children: <Widget>[
                         Text(
                           context.tr(
-                              '让这台手机连上电脑上的桥：电脑运行 pair-phone.cmd 出二维码，手机相机扫一下就能填好；也可以点下面手动填。'),
+                              '让这台手机连上电脑上的桥。电脑端要单独下载「dsh-mobile-bridge」包（发布页里），解开后先双击 start-bridge.cmd，再双击 pair-phone.cmd 出二维码，手机扫一下就能填好；也可以点下面手动填。'),
                           style: TextStyle(
                               color: DshColors.textDim,
                               fontSize: 12,
                               height: 1.5),
+                        ),
+                        const SizedBox(height: 6),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton.icon(
+                            onPressed: () => DshHost.openUrl(
+                                'https://github.com/zmm863-commits/paopaocat-deepseek-harness-mobile/releases/latest'),
+                            icon: const Icon(Icons.download_outlined, size: 16),
+                            label: Text(context.tr('下载电脑端程序')),
+                          ),
                         ),
                         const SizedBox(height: 10),
                         Align(

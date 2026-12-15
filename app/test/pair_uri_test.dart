@@ -28,6 +28,11 @@ String _textOf(WidgetTester t, String label) {
 
 void main() {
   testWidgets('扫到的 URI 自动填好地址/端口/配对码', (tester) async {
+    // 页面是 ListView（懒构建）：默认 800x600 视口装不下「指纹」那一栏。
+    // 0.89 起顶部多了「下载电脑端程序」按钮，把指纹栏挤出了视口 → 调大视口。
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
     const uri =
         'dsh-mobile://pair?host=192.168.50.7&port=8788&code=246810&protocol=wss&fp=AB:CD:EF&v=1';
     await tester.pumpWidget(_host(uri));

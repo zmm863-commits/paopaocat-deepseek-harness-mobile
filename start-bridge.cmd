@@ -16,7 +16,7 @@ echo.
 rem IMPORTANT: the Agent workspace must sit on a path whose ACL can be changed.
 rem If it lives under "D:\新建文件夹\..." (non-ASCII + restricted ACL), every tool
 rem call fails with: SetNamedSecurityInfoW failed (Win32 5): grantWrite(...)
-set DSH_MOBILE_CWD=C:\Users\25894\dsh-mobile-workspace
+set DSH_MOBILE_CWD=%USERPROFILE%\dsh-mobile-workspace
 if not exist "%DSH_MOBILE_CWD%" mkdir "%DSH_MOBILE_CWD%"
 
 if /i "%~1"=="ws" (

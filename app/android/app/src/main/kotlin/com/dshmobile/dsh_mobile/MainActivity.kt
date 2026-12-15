@@ -121,7 +121,6 @@ class MainActivity : FlutterActivity() {
         /** 运行时申请麦克风权限的 requestCode（语音输入要用）。 */
         private const val REQ_MIC = 4714
         private const val REQ_MIC_RECORD = 4717
-        private const val REQ_BIOMETRIC = 4718
 
         /** 「保存文件」选择器（导出运行日志）的 requestCode。 */
         private const val REQ_EXPORT = 4715
@@ -176,9 +175,6 @@ class MainActivity : FlutterActivity() {
 
     /// 0.89（B2）：桌面快捷方式带来的动作（new / demo），冷启动时存下来。
     private var pendingShortcut: String? = null
-
-    /// 0.89（B1）：系统锁屏验证的结果回调（等 onActivityResult）。
-    private var pendingBiometric: MethodChannel.Result? = null
 
     /// 0.88：冷启动时从通知 Intent 里取出的会话 id —— Dart 壳层就绪后
     /// 调 takeLaunchSession 取走并清空（一次性语义）。
@@ -881,35 +877,6 @@ class MainActivity : FlutterActivity() {
                         val body = call.argument<String>("body") ?: ""
                         val tag = call.argument<String>("tag") ?: ""
                         result.success(DshSessionNotify.notify(this, title, body, tag))
-                    }
-                    // 0.89（B1）：这台设备有没有可用的锁屏凭据（设置过 PIN/图案/指纹/人脸）。
-                    "biometricAvailable" -> {
-                        val km = getSystemService(android.content.Context.KEYGUARD_SERVICE)
-                                as android.app.KeyguardManager
-                        result.success(km.isDeviceSecure)
-                    }
-                    // 0.89（B1）：拉起系统锁屏验证。走 KeyguardManager（系统凭据），
-                    // 不引入任何第三方库 —— 手机设过 PIN/图案/指纹就能用。
-                    "biometricVerify" -> {
-                        val km = getSystemService(android.content.Context.KEYGUARD_SERVICE)
-                                as android.app.KeyguardManager
-                        if (!km.isDeviceSecure) {
-                            result.error("NO_CREDENTIAL", "这台手机没有设置锁屏密码或指纹", null)
-                            return@setMethodCallHandler
-                        }
-                        if (pendingBiometric != null) {
-                            result.error("BUSY", "上一次验证还没结束", null)
-                            return@setMethodCallHandler
-                        }
-                        pendingBiometric = result
-                        val intent = km.createConfirmDeviceCredentialIntent(
-                                "验证身份", "解锁后继续使用泡泡猫 DSH")
-                        if (intent == null) {
-                            pendingBiometric = null
-                            result.error("UNAVAILABLE", "系统没有提供验证界面", null)
-                        } else {
-                            startActivityForResult(intent, REQ_BIOMETRIC)
-                        }
                     }
                     // 0.89（B2）：拉取「快捷方式冷启动」的动作（一次性）。
                     "takeShortcut" -> {
@@ -2136,14 +2103,6 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-
-        // 0.89（B1）：系统锁屏验证的结果。
-        if (requestCode == REQ_BIOMETRIC) {
-            val pending = pendingBiometric
-            pendingBiometric = null
-            pending?.success(resultCode == Activity.RESULT_OK)
-            return
-        }
 
         // ⚠️ 导出日志这条**必须**排在 `pendingResult` 那个 early-return 之前：
         // 它用的是独立的 pendingExportResult，混在一起会导致系统回来时提前 return、

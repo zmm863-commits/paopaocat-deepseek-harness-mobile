@@ -76,19 +76,13 @@ class AppShell extends StatefulWidget {
   State<AppShell> createState() => _AppShellState();
 }
 
-class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
+class _AppShellState extends State<AppShell> {
   /// 当前底部 Tab。
   ///
   /// ⚠️ 初始值不再是 0：真机反馈「用相机/相册取图回来会跳回首页」——
   /// 不管那是 Activity 被重建还是别的，**把"上次停在哪一页"存下来**都能让用户
   /// 回到原处。恢复在 [initState] 里做（那时才有 widget.appSettings）。
   int _index = 0;
-
-  /// 0.89（B1）：锁屏遮罩是否在（设置里开启「启动时验证」后才会有）。
-  bool _locked = false;
-
-  /// 已经为本次前台做过验证（防止反复弹）。
-  bool _checkedThisForeground = false;
 
   /// 页面控制器：底部标签切换时的**翻页动画**靠它。
   ///
@@ -311,14 +305,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     DshHost.takePairUri().then((uri) {
       if (uri != null && uri.isNotEmpty) _openPairFromUri(uri);
     });
-    // 0.89（B1）：开了「启动时验证」→ 先把界面盖住，等用户过系统锁屏。
-    //
-    // ⚠️ 竞态：`appSettings.load()` 是异步的（main 里没有 await），这里读到的
-    //    可能还是默认值 false。所以再加一个「首次加载完成」的监听 —— 一旦
-    //    读到 biometricLock=true 且还没应用过，就立刻锁上（只应用一次）。
-    WidgetsBinding.instance.addObserver(this);
-    widget.appSettings.addListener(_onSettingsForLock);
-    _applyStartupLock();
     // 0.89（B2）：桌面快捷方式（新会话 / 演示会话）。
     DshHost.bindShortcut(_onShortcut);
     DshHost.takeShortcut().then((act) {
@@ -337,70 +323,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   /// 两条路：冷启动用 takePairUri 拉一次，App 已在前台靠 onPairUri 推送。
   /// 打不开配对页（比如当前在别的 Tab）也照样 push —— 配对是独立页面，
   /// 从哪儿进来都应该能到。
-  /// 0.89（B1）：启动锁只应用一次（避免每次设置变化都锁屏）。
-  bool _startupLockApplied = false;
-
-  void _applyStartupLock() {
-    if (_startupLockApplied) return;
-    if (!widget.appSettings.biometricLock) return;
-    _startupLockApplied = true;
-    _locked = true;
-    unawaited(_verifyBiometric());
-  }
-
-  void _onSettingsForLock() {
-    if (!mounted) return;
-    if (_startupLockApplied) {
-      widget.appSettings.removeListener(_onSettingsForLock);
-      return;
-    }
-    if (widget.appSettings.biometricLock) {
-      setState(_applyStartupLock);
-    }
-  }
-
-  /// 0.89（B1）：验证进行中（防止连点/重复弹系统验证）。
-  bool _verifying = false;
-
-  /// 系统验证界面会让 App 短暂「暂停→恢复」。刚发起验证时置 true，
-  /// 这次的 resumed 不重新上锁（否则完成/取消后立刻又弹一次，死循环 —— 真机踩到）。
-  bool _ignoreNextResume = false;
-
-  /// App 真的切到后台过（paused）。只有这种才在回来时重新上锁。
-  bool _wasBackground = false;
-
-  Future<void> _verifyBiometric() async {
-    if (_verifying) return;
-    _verifying = true;
-    _ignoreNextResume = true;
-    try {
-      final ok = await DshHost.biometricVerify();
-      if (!mounted) return;
-      setState(() => _locked = !ok);
-    } finally {
-      _verifying = false;
-    }
-  }
-
-  /// 0.89（B1）：回到前台时（切 App 回来）也要求验证一次。
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    super.didChangeAppLifecycleState(state);
-    if (state == AppLifecycleState.paused) {
-      _wasBackground = true;
-    } else if (state == AppLifecycleState.resumed) {
-      final ignore = _ignoreNextResume;
-      _ignoreNextResume = false;
-      final fromBackground = _wasBackground;
-      _wasBackground = false;
-      if (ignore) return; // 刚从系统验证界面回来
-      if (widget.appSettings.biometricLock && fromBackground) {
-        setState(() => _locked = true);
-        unawaited(_verifyBiometric());
-      }
-    }
-  }
-
   /// 桌面快捷方式（0.89，B2）：new → 新会话；demo → 演示会话。
   void _onShortcut(String action) {
     debugPrint('[dsh-nav] 快捷方式 → $action');
@@ -470,8 +392,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    widget.appSettings.removeListener(_onSettingsForLock);
     super.dispose();
     // 摘掉原生回调：State 销毁后原生不该再调到一个已经失效的对象。
     DshHost.onSystemBack = null;
@@ -962,9 +882,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       ),
     ];
 
-    return Stack(
-      children: <Widget>[
-        PopScope(
+    return PopScope(
       // 这条 PopScope 是**兜底**：原生那条路（OnBackInvokedCallback）在真机上是
       // 确定会走到的（见 MainActivity），但万一某台设备/某个版本上框架这条路更快，
       // 也让它走同一套判断，别出现"两套行为不一样"。
@@ -1054,38 +972,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           ],
         ),
       ),
-        ),
-        // 0.89（B1）：锁屏遮罩（盖住整个壳层）。
-        if (_locked)
-          Positioned.fill(
-            child: Container(
-              color: DshColors.bg,
-              alignment: Alignment.center,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(Icons.lock_outline,
-                      size: 36, color: DshColors.textDim),
-                  const SizedBox(height: 12),
-                  Text(context.tr('需要验证身份'),
-                      style: TextStyle(
-                          color: DshColors.text,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
-                  Text(context.tr('点下面的按钮，用系统锁屏（PIN / 图案 / 指纹 / 人脸）解锁'),
-                      style: TextStyle(
-                          color: DshColors.textDim, fontSize: 12)),
-                  const SizedBox(height: 14),
-                  FilledButton(
-                    onPressed: _verifyBiometric,
-                    child: Text(context.tr('验证')),
-                  ),
-                ],
-              ),
-            ),
-          ),
-      ],
     );
   }
 }

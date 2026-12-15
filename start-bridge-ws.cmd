@@ -17,7 +17,7 @@ echo.
 rem The Agent workspace must sit on an ACL-writable path.
 rem Under "D:\新建文件夹\..." every tool call fails with:
 rem   SetNamedSecurityInfoW failed (Win32 5): grantWrite(...)
-set DSH_MOBILE_CWD=C:\Users\25894\dsh-mobile-workspace
+set DSH_MOBILE_CWD=%USERPROFILE%\dsh-mobile-workspace
 if not exist "%DSH_MOBILE_CWD%" mkdir "%DSH_MOBILE_CWD%"
 
 set DSH_MOBILE_HOST=0.0.0.0
