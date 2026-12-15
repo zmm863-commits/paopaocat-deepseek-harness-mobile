@@ -469,7 +469,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   /// 输入框内容变化 → 只关心"有没有内容"这一个布尔量，避免每次按键都整页重建。
   void _onInputChanged() {
-    final has = _input.text.trim().isNotEmpty;
+    // 0.89（A1）：有待发送图片时也算「有内容」—— 只加图片没打字也能发。
+    final has = _input.text.trim().isNotEmpty || _pendingImages.isNotEmpty;
     if (has == _hasInput) return;
     setState(() => _hasInput = has);
   }
@@ -2016,9 +2017,18 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   Future<void> _send() async {
-    final text = _input.text.trim();
+    var text = _input.text.trim();
     final acp = _acp;
-    if (text.isEmpty || _running || _sendBusy || acp == null) return;
+    if ((text.isEmpty && _pendingImages.isEmpty) ||
+        _running ||
+        _sendBusy ||
+        acp == null) {
+      return;
+    }
+    // 只发图片、没打字：给模型一句默认的话（空文本块 ACP 不一定收）。
+    if (text.isEmpty && _pendingImages.isNotEmpty) {
+      text = context.tr('请看这张图片');
+    }
 
     // 会话**在这一刻**才创建（缺陷 A），并且创建后记住 id（缺陷 B）——
     // 见 [_ensureSession] 的注释。建不出来就如实说，不把这条消息吞掉。
@@ -3045,7 +3055,10 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       // （不再转文字）。不支持才落回下面的看图代理老路。
       final acp = _acp;
       if (!isFile && kind != 'media' && (acp?.imagePromptsEnabled ?? false)) {
-        setState(() => _pendingImages.add(path));
+        setState(() {
+          _pendingImages.add(path);
+          _hasInput = true;
+        });
         messenger.showSnackBar(
             SnackBar(content: Text(context.tr('已加入 1 张图片，点发送一起发出去'))));
         debugPrint('[chat] attach($kind) -> pending image $path');
@@ -3766,8 +3779,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                     button: true,
                     label: context.tr('移除这张图片'),
                     child: InkWell(
-                      onTap: () =>
-                          setState(() => _pendingImages.remove(path)),
+                      onTap: () => setState(() {
+                        _pendingImages.remove(path);
+                        _hasInput = _input.text.trim().isNotEmpty ||
+                            _pendingImages.isNotEmpty;
+                      }),
                       child: Container(
                         width: 20,
                         height: 20,

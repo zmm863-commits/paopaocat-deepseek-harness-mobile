@@ -312,11 +312,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       if (uri != null && uri.isNotEmpty) _openPairFromUri(uri);
     });
     // 0.89（B1）：开了「启动时验证」→ 先把界面盖住，等用户过系统锁屏。
+    //
+    // ⚠️ 竞态：`appSettings.load()` 是异步的（main 里没有 await），这里读到的
+    //    可能还是默认值 false。所以再加一个「首次加载完成」的监听 —— 一旦
+    //    读到 biometricLock=true 且还没应用过，就立刻锁上（只应用一次）。
     WidgetsBinding.instance.addObserver(this);
-    if (widget.appSettings.biometricLock) {
-      _locked = true;
-      unawaited(_verifyBiometric());
-    }
+    widget.appSettings.addListener(_onSettingsForLock);
+    _applyStartupLock();
     // 0.89（B2）：桌面快捷方式（新会话 / 演示会话）。
     DshHost.bindShortcut(_onShortcut);
     DshHost.takeShortcut().then((act) {
@@ -335,14 +337,48 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   /// 两条路：冷启动用 takePairUri 拉一次，App 已在前台靠 onPairUri 推送。
   /// 打不开配对页（比如当前在别的 Tab）也照样 push —— 配对是独立页面，
   /// 从哪儿进来都应该能到。
-  Future<void> _verifyBiometric() async {
-    final ok = await DshHost.biometricVerify();
+  /// 0.89（B1）：启动锁只应用一次（避免每次设置变化都锁屏）。
+  bool _startupLockApplied = false;
+
+  void _applyStartupLock() {
+    if (_startupLockApplied) return;
+    if (!widget.appSettings.biometricLock) return;
+    _startupLockApplied = true;
+    _locked = true;
+    unawaited(_verifyBiometric());
+  }
+
+  void _onSettingsForLock() {
     if (!mounted) return;
-    if (ok) {
-      setState(() => _locked = false);
-    } else {
-      // 没通过：保持遮罩，让用户再试一次（或允许点击重试）。
-      setState(() => _locked = true);
+    if (_startupLockApplied) {
+      widget.appSettings.removeListener(_onSettingsForLock);
+      return;
+    }
+    if (widget.appSettings.biometricLock) {
+      setState(_applyStartupLock);
+    }
+  }
+
+  /// 0.89（B1）：验证进行中（防止连点/重复弹系统验证）。
+  bool _verifying = false;
+
+  /// 系统验证界面会让 App 短暂「暂停→恢复」。刚发起验证时置 true，
+  /// 这次的 resumed 不重新上锁（否则完成/取消后立刻又弹一次，死循环 —— 真机踩到）。
+  bool _ignoreNextResume = false;
+
+  /// App 真的切到后台过（paused）。只有这种才在回来时重新上锁。
+  bool _wasBackground = false;
+
+  Future<void> _verifyBiometric() async {
+    if (_verifying) return;
+    _verifying = true;
+    _ignoreNextResume = true;
+    try {
+      final ok = await DshHost.biometricVerify();
+      if (!mounted) return;
+      setState(() => _locked = !ok);
+    } finally {
+      _verifying = false;
     }
   }
 
@@ -350,12 +386,18 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
-    if (state == AppLifecycleState.resumed) {
-      if (widget.appSettings.biometricLock && _checkedThisForeground) {
+    if (state == AppLifecycleState.paused) {
+      _wasBackground = true;
+    } else if (state == AppLifecycleState.resumed) {
+      final ignore = _ignoreNextResume;
+      _ignoreNextResume = false;
+      final fromBackground = _wasBackground;
+      _wasBackground = false;
+      if (ignore) return; // 刚从系统验证界面回来
+      if (widget.appSettings.biometricLock && fromBackground) {
         setState(() => _locked = true);
         unawaited(_verifyBiometric());
       }
-      _checkedThisForeground = true;
     }
   }
 
@@ -429,6 +471,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.appSettings.removeListener(_onSettingsForLock);
     super.dispose();
     // 摘掉原生回调：State 销毁后原生不该再调到一个已经失效的对象。
     DshHost.onSystemBack = null;
