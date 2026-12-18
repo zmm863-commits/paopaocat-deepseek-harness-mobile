@@ -214,7 +214,7 @@ class _AppShellState extends State<AppShell> {
 
   Future<void> _openExpertsPage({int initialTab = 0}) async {
     final req = ExpertTabRequest();
-    await Navigator.of(context).push(
+    final nav = Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => ExpertPage(
           dshHome: _runtime.nodeHome,
@@ -224,12 +224,16 @@ class _AppShellState extends State<AppShell> {
         ),
       ),
     );
-    if (!mounted) return;
+    // ⚠️ 请求必须在 **push 之后、页面还开着的时候** 发（下一帧）——
+    //    原来写在 `await push` 之后，等于等页面被 pop 才发：那时监听器早随
+    //    dispose 摘掉了，于是「使用技能」永远落在「专家」Tab（0.90 真机验证抓到）。
+    //    下一帧时 ExpertPage 已 initState 并挂好监听器（push 会安排一帧来建页面）。
     if (initialTab > 0) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) req.request(initialTab);
+        req.request(initialTab);
       });
     }
+    await nav;
   }
 
   /// 对话页的 key 序号：每开一页对话就 +1，保证不会复用上一个会话的状态。

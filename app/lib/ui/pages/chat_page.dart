@@ -2504,7 +2504,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         Navigator.of(context).pop(<String, Object>{'tab': 4});
         return;
       case '长会话助手':
-        Navigator.of(context).pop();
+        // ⚠️ 不 pop 会话页（0.90 真机验证抓到）：附件菜单是页内状态不是 route，
+        //    这里 pop 会把**会话页**关掉回首页，弹窗落在首页上，而「生成交接笔记」
+        //    要插进**本会话**的输入框 —— 页面都没了自然插不进去。
         unawaited(_openContextHelper());
         return;
       default:
