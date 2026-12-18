@@ -389,7 +389,12 @@ class LibraryScanner {
           continue;
         }
         if (child is! File) continue; // Link / 其它实体：跳过
-        if (baseName.startsWith('.') && kLibrarySkipFiles.contains(baseName)) {
+        // ⚠️ 原来写的是 `startsWith('.') && kLibrarySkipFiles.contains(...)` ——
+        //    而名单里 `Thumbs.db` / `desktop.ini` 都不以 `.` 开头，
+        //    `&&` 左边永远为假 → **这两个垃圾文件从来不会被排除**，
+        //    一直被当成"用户产物"列进资料库（0.90 测试批次抓到）。
+        //    名单本身就是精确匹配，不需要再加点号条件。
+        if (kLibrarySkipFiles.contains(baseName)) {
           continue;
         }
 

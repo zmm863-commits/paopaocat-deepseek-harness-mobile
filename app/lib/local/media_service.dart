@@ -34,6 +34,17 @@ class MediaResult {
   /// 用户主动取消（不是失败）。
   final bool cancelled;
 
+  /// 换一个结局标记（0.90）：进程是**用户点取消**杀掉的，服务层拿到的
+  /// 退出码与失败无异，但对用户来说不是失败 —— 由页面把 cancelled 标上。
+  MediaResult copyWith({bool? cancelled}) => MediaResult(
+        ok: ok,
+        exitCode: exitCode,
+        log: log,
+        file: file,
+        bytes: bytes,
+        cancelled: cancelled ?? this.cancelled,
+      );
+
   /// 给用户看的失败原因：脚本里的错误都写成 `错误：…` 走 stderr，
   /// 这里挑**最后一条**（脚本可能先报几次可恢复的提示，最后才定音）。
   String? get error {

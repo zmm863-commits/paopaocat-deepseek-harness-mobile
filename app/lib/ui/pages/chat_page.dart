@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
+import 'package:dsh_mobile/local/image_shrink.dart';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart' show PlatformException;
@@ -1389,7 +1390,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   void _onTextChunk(Map<String, dynamic> update, {required bool isThought}) {
     final messageId = update['messageId'] as String? ?? 'unknown';
-    final text = (update['content'] as Map?)?['text'] as String? ?? '';
+    // content 既可能是 TextContent 对象（Map），也可能是裸字符串 ——
+    // 硬 `as Map?` 遇到字符串会抛 TypeError，整条通知链断掉且没有兜底
+    // （0.90 测试批次踩到）。这里两种形状都认。
+    final rawContent = update['content'];
+    final text = rawContent is Map
+        ? (rawContent['text'] as String? ?? '')
+        : rawContent is String
+            ? rawContent
+            : '';
     if (text.isEmpty) return;
     debugPrint('[chat] ${isThought ? 'thought' : 'message'}: $text');
     if (!mounted) return;
@@ -1713,14 +1722,21 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   ({String? title, String? body})? _resolvePermissionDetail(
       AcpPermissionRequest req) {
     final card = req.toolCallId == null ? null : _toolById[req.toolCallId];
-    final acpSummary = req.actionSummary;
     final title = (req.toolTitle?.trim().isNotEmpty ?? false)
         ? req.toolTitle!.trim()
         : (card?.toolTitle?.trim().isNotEmpty ?? false)
             ? card!.toolTitle!.trim()
             : null;
-    final body = (acpSummary != null && acpSummary.trim().isNotEmpty)
-        ? acpSummary.trim()
+    // ⚠️ 「要执行的内容」不能用 actionSummary —— 它的优先级是
+    //    **标题 → 内容 → rawInput**，而标题就是工具名（"Edit file"），
+    //    于是这里永远显示工具名，真实要做的事（content 里的句子）
+    //    **在弹窗里从不出现**，用户看到工具名出现两遍（0.90 测试批次抓到）。
+    //    正确顺序：真实 content → rawInput → 工具卡命令。
+    //    回落只到工具卡命令为止：rawInput 在「技术细节」里已经有，
+    //    挪到正文等于同一件事显示两遍；工具名就是标题本身，更不该当内容。
+    final content = req.firstContentText?.trim();
+    final body = (content != null && content.isNotEmpty && content != title)
+        ? content
         : (card?.toolCommand?.trim().isNotEmpty ?? false)
             ? card!.toolCommand!.trim()
             : null;
@@ -2075,19 +2091,37 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     // 只在模型声明支持看图时才有值 —— 否则这些路径早就被转成文字插进输入框了。
     final List<Map<String, String>> imageBlocks = <Map<String, String>>[];
     final List<String> sentImages = <String>[];
+    // 0.90（A1 遗留）：先做体积保护 —— 大图降采样，压完还超限就如实提示。
+    // 否则撞上服务端 20MB 上限是**整条消息被拒**（连文字一起发不出去）。
+    var tooBigCount = 0;
+    var tooBigMb = 0.0;
     if (acp.imagePromptsEnabled && _pendingImages.isNotEmpty) {
       for (final path in _pendingImages) {
         try {
-          final bytes = await File(path).readAsBytes();
+          final raw = await File(path).readAsBytes();
+          final r = await shrinkImageForSend(raw);
+          if (r.shrunk) {
+            debugPrint('[chat] 图片降采样：$path '
+                '${raw.length} → ${r.bytes.length} 字节');
+          }
+          if (r.tooBig) {
+            tooBigCount++;
+            tooBigMb = r.bytes.length / (1024 * 1024);
+          }
           imageBlocks.add(<String, String>{
             'mimeType': _mimeOfPath(path),
-            'data': base64Encode(bytes),
+            'data': base64Encode(r.bytes),
           });
           sentImages.add(path);
         } catch (e) {
           debugPrint('[chat] 读图失败，跳过：$path ($e)');
         }
       }
+    }
+    if (tooBigCount > 0 && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(context.tr('图片 {0} MB 太大，服务端可能拒收（已尽量压缩）',
+              [tooBigMb.toStringAsFixed(1)]))));
     }
 
     _input.clear();
@@ -2463,10 +2497,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         Navigator.of(context).pop(<String, Object>{'expertTab': 1});
         return;
       case '定时任务':
-        // 下标 3 = 底部「定时任务」（顺序：首页 / 影视 / 资料库 / 定时任务 / 设置）。
-        // ⚠️ 这地方改过两次：2026-10-11 插「影视」3→4；2026-10-12 撤「本地大模型」4→3。
-        //    写死下标就是"增删一个 Tab 就会断"的地方 —— 改 Tab 必须搜这几个数字。
-        Navigator.of(context).pop(<String, Object>{'tab': 3});
+        // ⚠️ 下标 = 底部「定时任务」的位置。**改 Tab 必须搜这几个数字**：
+        //    当前顺序 首页(0) / Bot(1) / 创作台(2) / 资料库(3) / 定时任务(4) / 设置(5)。
+        //    历史踩坑：这里曾按 5 项时代写死 3，2026-10-17 Bot 插进下标 1 之后
+        //    没跟着改 → 点「定时任务」实际打开的是**资料库**（0.90 测试周期抓到）。
+        Navigator.of(context).pop(<String, Object>{'tab': 4});
         return;
       case '长会话助手':
         Navigator.of(context).pop();
@@ -2526,9 +2561,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(context.tr('回滚工作区？')),
-        content: Text(context.tr(
+        // DshRichText 而不是 Text：文案里的 `**不会删掉**` 是 Markdown，
+        // 用 Text 会把星号原样显示给用户（0.90 测试批次抓到）。
+        content: DshRichText(context.tr(
             '会把工作区里（快照里有的）那些文件恢复到这张快照时的样子。'
-            '**不会删掉**快照之后新出现的文件——多出来的那些要自己看。')),
+            '**不会删掉**快照之后新出现的文件——多出来的那些要自己看。'),
+            style: TextStyle(color: DshColors.textDim, fontSize: 13, height: 1.5)),
         actions: <Widget>[
           TextButton(
               onPressed: () => Navigator.of(ctx).pop(false),
@@ -2570,8 +2608,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           buf.writeln('**助手**：\n\n${m.text}\n');
           break;
         case ChatRole.tool:
-          buf.writeln('**工具 `${m.toolTitle ?? 'tool'}`**'
-              '（${m.toolStatus ?? '进行中'}）');
+          // 状态要与界面同一口径（协议原值 completed/in_progress 用户看不懂）——
+          // 与 message_stream.dart 的 statusLabel 同一套映射。
+          final st = switch (m.toolStatus) {
+            'completed' => context.tr('已完成'),
+            'failed' => context.tr('失败'),
+            'in_progress' => context.tr('进行中'),
+            _ => m.toolStatus ?? '进行中',
+          };
+          buf.writeln('**工具 `${m.toolTitle ?? 'tool'}`**（$st）');
           if ((m.toolCommand ?? '').trim().isNotEmpty) {
             buf.writeln('\n```\n${m.toolCommand!.trim()}\n```');
           }

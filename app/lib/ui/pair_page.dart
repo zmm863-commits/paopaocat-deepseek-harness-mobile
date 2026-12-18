@@ -39,12 +39,16 @@ class _PairPageState extends State<PairPage> {
     final uri = widget.initialUri;
     if (uri != null && uri.isNotEmpty) {
       // 首帧之后再填：_applyUri 会 showSnackBar，需要 Scaffold 已在树上。
-      WidgetsBinding.instance.addPostFrameCallback((_) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
         if (!mounted) return;
-        _applyUri(uri);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(context.tr('已从扫码结果填好，确认无误后点连接'))),
-        );
+        final applied = await _applyUri(uri);
+        if (!mounted || applied == null) return; // 失败时 _applyUri 自己弹过错误
+        // 只有真填上了才说「填好了」—— 0.89 会无论成败都弹这句假话
+        // （解析失败时用户先看到「已填好」再看到「无法识别」，两句自相矛盾）。
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(applied
+                ? context.tr('已从扫码结果填好，确认无误后点连接')
+                : context.tr('地址已填好，配对码请手填'))));
       });
     }
   }
@@ -61,9 +65,19 @@ class _PairPageState extends State<PairPage> {
   }
 
   /// 解析 `dsh-mobile://pair?host=…&port=…&code=…&protocol=wss&fp=…&v=1`
-  void _applyUri(String raw) {
+  ///
+  /// 返回值（0.90 改）：
+  ///   - `null`  = 没填成（已在里面弹了「无法识别」）；
+  ///   - `true`  = 地址与配对码都填了；
+  ///   - `false` = **地址填了、配对码没有**（「用这个」走的就是这条路 ——
+  ///     保存的连接本来就不带配对码，配对码是一次性的，只能手填）。
+  ///
+  /// ⚠️ 原来是 `void`，且守卫写成 `hostMatch == null || codeMatch == null`
+  ///    就整体 return —— 于是缺 code 时**连 host/port/指纹都不填**，
+  ///    0.89 C2 的「点一下就用它重连」整条失效（0.90 测试批次抓到）。
+  Future<bool?> _applyUri(String raw) async {
     final text = raw.trim();
-    if (text.isEmpty) return;
+    if (text.isEmpty) return null;
 
     final hostMatch = RegExp(r'host=([^&\s]+)').firstMatch(text);
     final portMatch = RegExp(r'port=(\d+)').firstMatch(text);
@@ -72,20 +86,20 @@ class _PairPageState extends State<PairPage> {
         RegExp(r'protocol=(wss|ws)', caseSensitive: false).firstMatch(text);
     final fpMatch = RegExp(r'fp=([^&\s]+)').firstMatch(text);
 
-    if (hostMatch == null || codeMatch == null) {
+    if (hostMatch == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(context
               .tr('无法识别该内容，应形如 dsh-mobile://pair?host=...&port=...&code=...')),
         ),
       );
-      return;
+      return null;
     }
 
     setState(() {
       _hostController.text = hostMatch.group(1)!;
       if (portMatch != null) _portController.text = portMatch.group(1)!;
-      _codeController.text = codeMatch.group(1)!;
+      if (codeMatch != null) _codeController.text = codeMatch.group(1)!;
       _useTls = (protoMatch?.group(1)?.toLowerCase() ?? 'ws') == 'wss';
       final relayMatch = RegExp(r'relay=([^&\s]+)').firstMatch(text);
       if (relayMatch != null) {
@@ -103,6 +117,7 @@ class _PairPageState extends State<PairPage> {
         }
       }
     });
+    return codeMatch != null;
   }
 
   Future<void> _submit() async {
@@ -264,7 +279,7 @@ class _PairPageState extends State<PairPage> {
                 ? null
                 : () async {
                     final data = await Clipboard.getData('text/plain');
-                    _applyUri(data?.text ?? '');
+                    await _applyUri(data?.text ?? '');
                   },
             icon: const Icon(Icons.content_paste),
             label: Text(context.tr('从剪贴板粘贴配对信息（含指纹）')),

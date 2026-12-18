@@ -2986,7 +2986,10 @@ Uri _uriOf(SavedEndpoint ep) {
     queryParameters: <String, String>{
       'host': ep.host,
       'port': '${ep.port}',
-      'code': '',
+      // ⚠️ 不许写 'code': '' —— Dart 的 Uri 对空值连 `=` 都不给，产出的是
+      //    `…&port=8788&code&protocol=wss…`，配对页的 `code=(\d+)` 匹配不到，
+      //    于是**整条预填直接失效**（0.90 测试批次抓到，0.89 C2 的按钮等于没用）。
+      //    保存的连接本来就没有配对码（配对码是一次性的），留空由用户手填。
       'protocol': ep.useTls ? 'wss' : 'ws',
       if ((ep.fingerprint ?? '').isNotEmpty) 'fp': ep.fingerprint!,
       if ((ep.relayUrl ?? '').isNotEmpty) 'relay': ep.relayUrl!,

@@ -7,8 +7,16 @@
 /// 很难从代码上肉眼看出来。
 ///
 /// 所以这里除了钉住顺序，还钉住**每个写死下标的实际值**
-/// （`设置 = 4`、`定时任务 = 3`），改动时必须两边一起改。
+/// （`设置 = 5`、`定时任务 = 4`），改动时必须两边一起改。
+///
+/// ⚠️ 0.90 补的**源码级断言**：原来只断言 `labels.indexOf('定时任务') == 4`，
+/// 可它断言的是「标签在第 4 位」，**根本没看 chat_page 里写的是几** ——
+/// 2026-10-17 Bot 插进下标 1 后，附件菜单还写着 `{'tab': 3}`，
+/// 于是点「定时任务」打开的是**资料库**，而这条测试一直是绿的（假通过）。
+/// 现在直接读源码把两个数字对上，谁改漏一处就红。
 library;
+
+import 'dart:io';
 
 import 'package:dsh_mobile/ui/widgets/bottom_nav.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -43,5 +51,42 @@ void main() {
     expect(labels.indexOf('创作台'), 2);
     // Bot 就插在首页右边（用户 2026-10-17 的要求）
     expect(labels.indexOf('Bot'), 1);
+  });
+
+  test('⚠️ 源码对账：chat_page 附件菜单的 tab 下标必须等于「定时任务」的真实下标', () {
+    final labels = DshBottomNav.items.map((i) => i.label).toList();
+    final src = File('lib/ui/pages/chat_page.dart').readAsStringSync();
+
+    // 附件菜单里唯一一处带 tab 的跳转
+    final m = RegExp(r"\{'tab':\s*(\d+)\}").firstMatch(src);
+    expect(m, isNotNull,
+        reason: '附件菜单的「定时任务」跳转找不到了 —— 是改名了还是删了？');
+    final written = int.parse(m!.group(1)!);
+    expect(written, labels.indexOf('定时任务'),
+        reason: 'chat_page 写死了 tab=$written，但「定时任务」实际在第 '
+            '${labels.indexOf('定时任务')} 位 —— 点它会跳到'
+            '${labels[written]}（0.90 抓到过一次：写 3 跳成资料库）');
+
+    // 旧值残留直接算错：Bot 插入后 3 是「资料库」
+    expect(RegExp(r"\{'tab':\s*3\}").hasMatch(src), isFalse,
+        reason: "tab=3 是「资料库」，附件菜单不该跳它");
+  });
+
+  test('⚠️ 源码对账：app_shell 写死的「设置」下标必须等于真实下标', () {
+    final labels = DshBottomNav.items.map((i) => i.label).toList();
+    final src = File('lib/ui/app_shell.dart').readAsStringSync();
+
+    final settings = labels.indexOf('设置');
+    // 「去配模型」「打开设置」几处入口都直接写死 _goToTab(设置)
+    expect(RegExp(r'_goToTab\(' + '$settings' + r'\)').hasMatch(src), isTrue,
+        reason: 'app_shell 里没有 _goToTab($settings) —— 「设置」的真实下标是 '
+            '$settings，写死的那几处入口要一起改');
+
+    // 所有写死的 _goToTab(N) 都必须是合法下标（越界会被壳层直接忽略 = 点了没反应）
+    for (final mm in RegExp(r'_goToTab\((\d+)\)').allMatches(src)) {
+      final n = int.parse(mm.group(1)!);
+      expect(n, lessThan(labels.length),
+          reason: '_goToTab($n) 越界了（只有 ${labels.length} 项），点了会没反应');
+    }
   });
 }

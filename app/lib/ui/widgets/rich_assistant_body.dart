@@ -43,8 +43,10 @@ class RichAssistantBody extends StatelessWidget {
   Widget build(BuildContext context) {
     final segments = parseRichSegments(text, cwd: cwd);
     // 快路径：没有富元素 → 与旧实现完全一致的 Text（不包任何容器）。
+    // 唯一的例外是**行内公式**：它在解析时已就地转成可读文本，
+    // 这里必须用转换后的字符串，否则整段还是原始 LaTeX 源码。
     if (!hasRichContent(segments)) {
-      return Text(text, style: style);
+      return Text(replaceInlineMath(text), style: style);
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -75,7 +77,59 @@ class RichAssistantBody extends StatelessWidget {
           padding: EdgeInsets.only(top: top),
           child: _MermaidCard(code: code),
         ),
+      // 0.90：公式 —— 直接画可读文本，底下留一行原文（可长按复制）。
+      RichMathSegment(:final latex) => Padding(
+          padding: EdgeInsets.only(top: top),
+          child: _MathBox(latex: latex),
+        ),
     };
+  }
+}
+
+/// 公式框（0.90）：上面是转好的可读文本，下面一行原文（长按可复制）。
+///
+/// 为什么留原文：[latexToText] 是保守映射，认不出的命令会原样留在可读文本里；
+/// 看不懂时用户至少能拿到完整 LaTeX 自己去别处渲染。
+class _MathBox extends StatelessWidget {
+  const _MathBox({required this.latex});
+
+  final String latex;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = latexToText(latex);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: DshColors.surface,
+        borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
+        border: Border.all(color: DshColors.line),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            text,
+            style: TextStyle(
+                color: DshColors.text,
+                fontSize: 15,
+                height: 1.6,
+                fontFamily: 'monospace'),
+          ),
+          if (text != latex) ...<Widget>[
+            const SizedBox(height: 6),
+            Text(
+              latex,
+              style: TextStyle(
+                  color: DshColors.textFaint, fontSize: 11, height: 1.4),
+              maxLines: 4,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ],
+        ],
+      ),
+    );
   }
 }
 

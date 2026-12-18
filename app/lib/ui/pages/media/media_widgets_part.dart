@@ -334,26 +334,39 @@ extension _MediaBuilders on _MediaPageState {
       );
     }
     // 失败：显示脚本的**原话**（它通常已经说清了怎么办），并给一个重试。
-    final err = r.cancelled
+    //
+    // **用户主动取消不算失败**（0.90）：原来 `cancelled` 是个死字段
+    // （没人传 true），于是点「取消生成」先看到「已取消。」，几秒后又弹
+    // 一张「没成功 + 脚本原话」，像"取消也算失败"。现在页面会把标记补上，
+    // 这里按标记走中性样式：不写「没成功」、不描红边。
+    final cancelled = r.cancelled;
+    final err = cancelled
         ? context.tr('已取消。')
         : (r.error ?? context.tr('生成失败（没有更多信息）。'));
-    final needKey = err.contains('Key') || err.contains('密钥');
+    final needKey = !cancelled && (err.contains('Key') || err.contains('密钥'));
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: DshColors.surface,
         borderRadius: BorderRadius.circular(DshMetrics.radius(10)),
-        border: Border.all(color: DshColors.err.withValues(alpha: 0.5), width: 0.8),
+        border: Border.all(
+            color: cancelled
+                ? DshColors.line
+                : DshColors.err.withValues(alpha: 0.5),
+            width: 0.8),
       ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: <Widget>[
-        Text(context.tr('没成功'),
+        Text(cancelled ? err : context.tr('没成功'),
             style: TextStyle(
-                color: DshColors.err,
+                color: cancelled ? DshColors.textDim : DshColors.err,
                 fontSize: 12.5,
                 fontWeight: FontWeight.w600)),
-        const SizedBox(height: 6),
-        Text(err,
-            style: TextStyle(color: DshColors.textDim, fontSize: 11.5, height: 1.45)),
+        if (!cancelled) ...<Widget>[
+          const SizedBox(height: 6),
+          Text(err,
+              style:
+                  TextStyle(color: DshColors.textDim, fontSize: 11.5, height: 1.45)),
+        ],
         if (needKey) ...<Widget>[
           const SizedBox(height: 6),
           TextButton.icon(

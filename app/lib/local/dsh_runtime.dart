@@ -131,6 +131,12 @@ class DshHost {
 
   static void bindShortcut(void Function(String action) callback) {
     onShortcut = callback;
+    // ⚠️ 必须自己装一次 handler（0.90 加固）：原来这里只赋回调，
+    //    收不收得到 `shortcut` 全靠**调用顺序** —— `app_shell.initState` 里
+    //    `bindOpenSession` 恰好排在 `bindShortcut` 前面，它装的 handler
+    //    才顺带把消息收了。谁调整那两行顺序，「App 活着时点桌面图标」
+    //    就会**静默失效**（没有任何报错）。`setMethodCallHandler` 是幂等的。
+    _installHandler();
   }
 
   /// 扫码配对（0.88，C2）：扫到的 `dsh-mobile://pair?...` URI（冷启动拉取一次）。

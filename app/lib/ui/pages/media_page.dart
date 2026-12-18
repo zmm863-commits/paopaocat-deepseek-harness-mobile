@@ -849,6 +849,7 @@ class _MediaPageState extends State<MediaPage> {
     }
     setState(() {
       _imgBusy = true;
+      _imgCancelled = false;
       _imgResult = null;
       _imgLog = <String>[];
       _imgStarted = DateTime.now();
@@ -858,7 +859,7 @@ class _MediaPageState extends State<MediaPage> {
     // ⚠️ 只发**这家支持的**东西：MiniMax 不吃参考图，万相没有比例参数
     //    （`_syncVendorOptions` 已经把不支持的值清空了，这里再挡一道）。
     final io = MediaVendors.imageOptions(_imageProvider);
-    final r = await _media.generateImage(
+    var r = await _media.generateImage(
       prompt: prompt,
       size: _size,
       ratio: _imgRatio.isEmpty ? null : _imgRatio,
@@ -880,6 +881,10 @@ class _MediaPageState extends State<MediaPage> {
     if (!mounted) return;
     setState(() {
       _imgBusy = false;
+      if (_imgCancelled) {
+        _imgCancelled = false;
+        r = r.copyWith(cancelled: true);
+      }
       _imgResult = r;
     });
     if (r.ok) {
@@ -896,6 +901,7 @@ class _MediaPageState extends State<MediaPage> {
     }
     setState(() {
       _vidBusy = true;
+      _vidCancelled = false;
       _vidResult = null;
       _vidLog = <String>[];
       _vidStarted = DateTime.now();
@@ -905,7 +911,7 @@ class _MediaPageState extends State<MediaPage> {
     // 这家不吃首帧图（万相只有文生视频）时**不传** —— 传了也只会被上游忽略，
     // 反而让用户以为"我选了首帧却没用上"。值本身留着，换回支持的那家还在。
     final vo = MediaVendors.videoOptions(_videoProvider);
-    final r = await _media.generateVideo(
+    var r = await _media.generateVideo(
       prompt: prompt,
       seconds: _seconds,
       ratio: _vidRatio,
@@ -927,6 +933,10 @@ class _MediaPageState extends State<MediaPage> {
     if (!mounted) return;
     setState(() {
       _vidBusy = false;
+      if (_vidCancelled) {
+        _vidCancelled = false;
+        r = r.copyWith(cancelled: true);
+      }
       _vidResult = r;
     });
     if (r.ok) {
@@ -935,7 +945,19 @@ class _MediaPageState extends State<MediaPage> {
     }
   }
 
+  /// 用户点过「取消」（0.90）：进程被 kill 后服务层照常回一个失败结果，
+  /// 但那不是失败 —— 结果回来时据此把 `cancelled` 标上，界面才不会
+  /// 在「已取消。」之后又弹一张「没成功」（`MediaResult.cancelled`
+  /// 原来是个**死字段**，全仓没人给它传 true，0.90 测试批次抓到）。
+  bool _imgCancelled = false;
+  bool _vidCancelled = false;
+
   void _cancel(bool isImage) {
+    if (isImage) {
+      _imgCancelled = true;
+    } else {
+      _vidCancelled = true;
+    }
     (isImage ? _imgProc : _vidProc)?.kill();
     _toast(context.tr('已取消。'));
   }

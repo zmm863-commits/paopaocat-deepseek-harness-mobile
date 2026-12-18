@@ -23,6 +23,10 @@ class _McpPageState extends State<McpPage> {
   List<CustomMcp> _items = const <CustomMcp>[];
   bool _loading = true;
 
+  /// 探活（0.90）：正在测的 url → null；测完的结果按 url 记。
+  final Set<String> _probing = <String>{};
+  final Map<String, McpProbeResult> _probes = <String, McpProbeResult>{};
+
   @override
   void initState() {
     super.initState();
@@ -119,6 +123,24 @@ class _McpPageState extends State<McpPage> {
     await _load();
   }
 
+  /// 点「测一下」：真发一次 initialize 握手，结果画在条目下面。
+  ///
+  /// 为什么（0.90）：0.89 上线自定义 MCP 时如实记着「不探活 —— 一个坏 MCP
+  /// 可能让会话开不起来」。加之前先测，坏地址当场现形，不用等开新会话。
+  Future<void> _probe(CustomMcp m) async {
+    if (_probing.contains(m.url)) return;
+    setState(() {
+      _probing.add(m.url);
+      _probes.remove(m.url);
+    });
+    final r = await probeCustomMcp(m);
+    if (!mounted) return;
+    setState(() {
+      _probing.remove(m.url);
+      _probes[m.url] = r;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -152,6 +174,9 @@ class _McpPageState extends State<McpPage> {
                       style: TextStyle(color: DshColors.textDim, fontSize: 12.5))
                 else
                   for (final m in _items)
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
                     Container(
                       margin: const EdgeInsets.only(bottom: 8),
                       padding: const EdgeInsets.all(10),
@@ -180,6 +205,20 @@ class _McpPageState extends State<McpPage> {
                             ),
                           ),
                           IconButton(
+                            tooltip: context.tr('测一下'),
+                            icon: _probing.contains(m.url)
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2))
+                                : Icon(Icons.network_check,
+                                    size: 18, color: DshColors.accent),
+                            onPressed: _probing.contains(m.url)
+                                ? null
+                                : () => _probe(m),
+                          ),
+                          IconButton(
                             tooltip: context.tr('删除'),
                             icon: Icon(Icons.delete_outline,
                                 size: 18, color: DshColors.err),
@@ -187,6 +226,34 @@ class _McpPageState extends State<McpPage> {
                           ),
                         ],
                       ),
+                    ),
+                      if (_probes[m.url] != null) ...<Widget>[
+                        const SizedBox(height: 6),
+                        Row(
+                          children: <Widget>[
+                            Icon(
+                                _probes[m.url]!.ok
+                                    ? Icons.check_circle_outline
+                                    : Icons.error_outline,
+                                size: 13,
+                                color: _probes[m.url]!.ok
+                                    ? DshColors.ok
+                                    : DshColors.err),
+                            const SizedBox(width: 5),
+                            Expanded(
+                              child: Text(
+                                _probes[m.url]!.detail,
+                                style: TextStyle(
+                                    color: _probes[m.url]!.ok
+                                        ? DshColors.textDim
+                                        : DshColors.err,
+                                    fontSize: 11),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                      ],
                     ),
               ],
             ),
