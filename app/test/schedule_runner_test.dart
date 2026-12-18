@@ -425,7 +425,7 @@ void main() {
 
     test('输出很长时摘要截断成一行（历史不该被整段日志塞满）', () async {
       final fake = _FakeRuntime(stdoutText: 'x' * 5000);
-      final sch = dueSchedule(store, dueIn: const Duration(seconds: -1));
+      dueSchedule(store, dueIn: const Duration(seconds: -1));
       final runner = ScheduleRunner(
         store: store,
         runtimeOf: () => fake,
